@@ -1,5 +1,7 @@
 ﻿import json
+import math
 import os
+import re
 import queue
 import sys
 import threading
@@ -30,6 +32,7 @@ from PyQt5.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -40,9 +43,11 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSplitter,
+    QSlider,
     QVBoxLayout,
     QWidget,
     QShortcut,
+    QStackedWidget,
 )
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWebEngineWidgets import QWebEngineView
@@ -60,6 +65,62 @@ TILE_DIR = RESOURCE_DIR / "assets" / "tiles" / "16"
 OSM_PATH = RESOURCE_DIR / "assets" / "school.osm"
 AMAP_KEY_DEFAULT = "fe76f3a78c7e5e2f7bbf98b78f1d345c"
 AMAP_SECURITY_DEFAULT = "fb5258d15490c0e4e5cb991540f4cfed"
+
+
+class CompassWidget(QWidget):
+    """Small 360-degree compass driven by the BDTA heading message."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.heading = None
+        self.setFixedSize(116, 116)
+
+    def set_heading(self, heading):
+        try:
+            self.heading = float(heading) % 360.0
+        except (TypeError, ValueError):
+            self.heading = None
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        center = self.rect().center()
+        radius = min(self.width(), self.height()) // 2 - 8
+        painter.setPen(QPen(Qt.white, 2))
+        painter.setBrush(QBrush(Qt.white))
+        painter.setOpacity(0.72)
+        painter.drawEllipse(center, radius, radius)
+        painter.setOpacity(1.0)
+
+        painter.setPen(QPen(Qt.darkBlue, 1))
+        for degree in range(0, 360, 30):
+            angle = math.radians(degree - 90)
+            outer_x = center.x() + math.cos(angle) * (radius - 3)
+            outer_y = center.y() + math.sin(angle) * (radius - 3)
+            inner_r = radius - (12 if degree % 90 == 0 else 8)
+            inner_x = center.x() + math.cos(angle) * inner_r
+            inner_y = center.y() + math.sin(angle) * inner_r
+            painter.drawLine(int(inner_x), int(inner_y), int(outer_x), int(outer_y))
+
+        painter.setPen(QPen(Qt.darkBlue))
+        painter.drawText(center.x() - 5, center.y() - radius + 16, "N")
+        painter.drawText(center.x() + radius - 17, center.y() + 5, "E")
+        painter.drawText(center.x() - 5, center.y() + radius - 7, "S")
+        painter.drawText(center.x() - radius + 10, center.y() + 5, "W")
+
+        if self.heading is not None:
+            angle = math.radians(self.heading - 90)
+            tip_x = center.x() + math.cos(angle) * (radius - 18)
+            tip_y = center.y() + math.sin(angle) * (radius - 18)
+            painter.setPen(QPen(Qt.red, 3))
+            painter.drawLine(center.x(), center.y(), int(tip_x), int(tip_y))
+            painter.setBrush(QBrush(Qt.red))
+            painter.drawEllipse(center, 4, 4)
+            painter.setPen(QPen(Qt.darkBlue))
+            painter.drawText(8, self.height() - 4, f"{self.heading:.1f}°")
+        else:
+            painter.setPen(QPen(Qt.darkGray))
+            painter.drawText(8, self.height() - 4, "--.-°")
 
 
 class OfflineMapWidget(QWidget):
@@ -243,6 +304,10 @@ def parse_nmea(line: str):
     line = line.strip()
     if not line.startswith("$"):
         return None
+
+    bdta_match = re.match(r"^\$BDTA\s*,?\s*([-+]?\d+(?:\.\d+)?)", line, re.IGNORECASE)
+    if bdta_match:
+        return {"raw": line, "type": "BDTA", "kind": "BDTA", "heading": bdta_match.group(1)}
 
     body = line[1:].split("*", 1)[0]
     parts = body.split(",")
@@ -772,6 +837,7 @@ class MainWindow(QMainWindow):
         self.config = load_config()
         self.last_lat = None
         self.last_lon = None
+        self.current_course = None
 
         if AVATAR_PATH.exists():
             self.setWindowIcon(QIcon(str(AVATAR_PATH)))
@@ -798,6 +864,8 @@ class MainWindow(QMainWindow):
         self.send_target = QComboBox()
         self.auto_gps_send = QCheckBox("自动发送坐标到GNSS")
         self.map_view = QWebEngineView()
+        self.compass_widget = CompassWidget()
+        self.page_stack = QStackedWidget()
 
         self._build_ui()
         self.refresh_ports()
@@ -893,6 +961,18 @@ class MainWindow(QMainWindow):
                     background: rgba(239, 68, 68, 190);
                     color: white;
                 }}
+                QPushButton#pageSwitch {{
+                    background: rgba(255, 255, 255, 120);
+                    color: #15324a;
+                    border: none;
+                    border-radius: 0px;
+                    font-family: "Microsoft YaHei";
+                    font-size: 13px;
+                    padding: 0 12px;
+                }}
+                QPushButton#pageSwitch:hover {{
+                    background: rgba(255, 255, 255, 170);
+                }}
             """)
         main = QVBoxLayout(root)
         main.setContentsMargins(0, 0, 0, 0)
@@ -918,14 +998,19 @@ class MainWindow(QMainWindow):
         min_btn = QPushButton("－")
         max_btn = QPushButton("□")
         close_btn = QPushButton("×")
+        switch_btn = QPushButton("调参")
         for btn in (min_btn, max_btn, close_btn):
             btn.setObjectName("titleButton")
             btn.setFixedSize(42, 30)
+        switch_btn.setObjectName("pageSwitch")
+        switch_btn.setFixedSize(64, 30)
         close_btn.setObjectName("closeButton")
         min_btn.clicked.connect(self.showMinimized)
         max_btn.clicked.connect(self.toggle_maximize)
         close_btn.clicked.connect(self.close)
+        switch_btn.clicked.connect(self.open_tuning_page)
         title_layout.addWidget(min_btn)
+        title_layout.addWidget(switch_btn)
         title_layout.addWidget(max_btn)
         title_layout.addWidget(close_btn)
         title_bar.mousePressEvent = self.title_mouse_press
@@ -1002,6 +1087,7 @@ class MainWindow(QMainWindow):
         controls.addStretch(1)
         header.addLayout(controls)
         top.addLayout(header, 1)
+        top.addWidget(self.compass_widget)
         content_layout.addLayout(top)
 
         result = QGroupBox("定位结果")
@@ -1068,9 +1154,177 @@ class MainWindow(QMainWindow):
         splitter.addWidget(map_group)
         splitter.setSizes([560, 560])
         content_layout.addWidget(splitter, 1)
-        main.addWidget(content, 1)
+        self.page_stack.addWidget(content)
+        self.page_stack.addWidget(self.build_tuning_page())
+        main.addWidget(self.page_stack, 1)
 
         self.setCentralWidget(root)
+
+    def build_tuning_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 0, 10, 10)
+        layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        back_btn = QPushButton("返回")
+        back_btn.clicked.connect(self.open_main_page)
+        title_label = QLabel("调参界面")
+        title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
+        title_row.addWidget(title_label)
+        title_row.addStretch(1)
+        title_row.addWidget(back_btn)
+        layout.addLayout(title_row)
+
+        pid_group = QGroupBox("PID 参数")
+        pid_layout = QGridLayout(pid_group)
+        self.kp_slider = QSlider(Qt.Horizontal)
+        self.kp_slider.setRange(0, 1000)
+        self.kp_slider.setValue(100)
+        self.kp_value = QLabel("1.00")
+        self.ki_slider = QSlider(Qt.Horizontal)
+        self.ki_slider.setRange(0, 1000)
+        self.ki_slider.setValue(0)
+        self.ki_value = QLabel("0.00")
+        self.kd_slider = QSlider(Qt.Horizontal)
+        self.kd_slider.setRange(0, 1000)
+        self.kd_slider.setValue(0)
+        self.kd_value = QLabel("0.00")
+        self.target_heading_edit = QLineEdit("0")
+        self.target_speed_edit = QLineEdit("2.5")
+        self.target_lat_edit = QLineEdit()
+        self.target_lon_edit = QLineEdit()
+        self.current_lat_tune_edit = QLineEdit("-")
+        self.current_lon_tune_edit = QLineEdit("-")
+        self.angle_error_edit = QLineEdit("0.00°")
+        self.pid_output_edit = QLineEdit("0.00")
+        self.route_distance_edit = QLineEdit("-")
+        for item in (
+            self.current_lat_tune_edit,
+            self.current_lon_tune_edit,
+            self.angle_error_edit,
+            self.pid_output_edit,
+            self.route_distance_edit,
+        ):
+            item.setReadOnly(True)
+            item.setStyleSheet("color: #db2777; font-weight: 700; background: transparent;")
+        self.nav_enable_box = QCheckBox("启用导航控制")
+        pid_layout.addWidget(QLabel("Kp"), 0, 0)
+        pid_layout.addWidget(self.kp_slider, 0, 1, 1, 4)
+        pid_layout.addWidget(self.kp_value, 0, 5)
+        pid_layout.addWidget(QLabel("Ki"), 1, 0)
+        pid_layout.addWidget(self.ki_slider, 1, 1, 1, 4)
+        pid_layout.addWidget(self.ki_value, 1, 5)
+        pid_layout.addWidget(QLabel("Kd"), 2, 0)
+        pid_layout.addWidget(self.kd_slider, 2, 1, 1, 4)
+        pid_layout.addWidget(self.kd_value, 2, 5)
+        pid_layout.addWidget(QLabel("目标航向"), 3, 0)
+        pid_layout.addWidget(self.target_heading_edit, 3, 1)
+        pid_layout.addWidget(QLabel("目标航速"), 3, 2)
+        pid_layout.addWidget(self.target_speed_edit, 3, 3)
+        pid_layout.addWidget(self.nav_enable_box, 3, 4, 1, 2)
+        pid_layout.addWidget(QLabel("目标纬度"), 4, 0)
+        pid_layout.addWidget(self.target_lat_edit, 4, 1)
+        pid_layout.addWidget(QLabel("目标经度"), 4, 2)
+        pid_layout.addWidget(self.target_lon_edit, 4, 3)
+        pid_layout.addWidget(QLabel("当前纬度"), 4, 4)
+        pid_layout.addWidget(self.current_lat_tune_edit, 4, 5)
+        pid_layout.addWidget(QLabel("当前经度"), 4, 6)
+        pid_layout.addWidget(self.current_lon_tune_edit, 4, 7)
+        pid_layout.addWidget(QLabel("角度误差"), 5, 0)
+        pid_layout.addWidget(self.angle_error_edit, 5, 1)
+        pid_layout.addWidget(QLabel("PID输出值"), 5, 2)
+        pid_layout.addWidget(self.pid_output_edit, 5, 3)
+        pid_layout.addWidget(QLabel("航线距离"), 5, 4)
+        pid_layout.addWidget(self.route_distance_edit, 5, 5)
+        self.kp_slider.valueChanged.connect(lambda v: self.kp_value.setText(f"{v / 100.0:.2f}"))
+        self.ki_slider.valueChanged.connect(lambda v: self.ki_value.setText(f"{v / 100.0:.2f}"))
+        self.kd_slider.valueChanged.connect(lambda v: self.kd_value.setText(f"{v / 100.0:.2f}"))
+        self.kp_slider.valueChanged.connect(lambda _v: self.update_tuning_status())
+        self.target_heading_edit.textChanged.connect(self.update_tuning_status)
+        self.target_lat_edit.textChanged.connect(self.update_tuning_status)
+        self.target_lon_edit.textChanged.connect(self.update_tuning_status)
+        layout.addWidget(pid_group)
+
+        nav_group = QGroupBox("导航指令")
+        nav_layout = QVBoxLayout(nav_group)
+        row1 = QHBoxLayout()
+        self.nav_sway_edit = QLineEdit("5")
+        self.nav_throttle_edit = QLineEdit("2.5")
+        self.nav_preview_edit = QLineEdit("$NAV,5,2.5*CS")
+        self.nav_preview_edit.setReadOnly(True)
+        row1.addWidget(QLabel("舵角"))
+        row1.addWidget(self.nav_sway_edit)
+        row1.addWidget(QLabel("油门"))
+        row1.addWidget(self.nav_throttle_edit)
+        preview_btn = QPushButton("生成指令")
+        preview_btn.clicked.connect(self.update_nav_preview)
+        row1.addWidget(preview_btn)
+        nav_layout.addLayout(row1)
+        nav_layout.addWidget(self.nav_preview_edit)
+        layout.addWidget(nav_group)
+
+        self.update_nav_preview()
+        self.update_tuning_status()
+        return page
+
+    def update_tuning_status(self):
+        try:
+            target_heading = float(self.target_heading_edit.text().strip())
+        except ValueError:
+            target_heading = 0.0
+        current_heading = self.current_course if self.current_course is not None else 0.0
+        angle_error = ((target_heading - current_heading + 540.0) % 360.0) - 180.0
+        pid_output = (self.kp_slider.value() / 100.0) * angle_error
+        self.angle_error_edit.setText(f"{angle_error:.2f}°")
+        self.pid_output_edit.setText(f"{pid_output:.2f}")
+        if self.last_lat is None or self.last_lon is None:
+            self.current_lat_tune_edit.setText("-")
+            self.current_lon_tune_edit.setText("-")
+        else:
+            self.current_lat_tune_edit.setText(f"{self.last_lat:.8f}")
+            self.current_lon_tune_edit.setText(f"{self.last_lon:.8f}")
+
+        try:
+            target_lat = float(self.target_lat_edit.text().strip())
+            target_lon = float(self.target_lon_edit.text().strip())
+            if self.last_lat is None or self.last_lon is None:
+                raise ValueError
+            distance = self.haversine_distance(self.last_lat, self.last_lon, target_lat, target_lon)
+            self.route_distance_edit.setText(
+                f"{distance / 1000.0:.3f} km" if distance >= 1000 else f"{distance:.1f} m"
+            )
+        except ValueError:
+            self.route_distance_edit.setText("-")
+
+    @staticmethod
+    def haversine_distance(lat1, lon1, lat2, lon2):
+        radius = 6371000.0
+        phi1 = math.radians(lat1)
+        phi2 = math.radians(lat2)
+        d_phi = math.radians(lat2 - lat1)
+        d_lam = math.radians(lon2 - lon1)
+        a = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2) ** 2
+        return 2 * radius * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+    def update_nav_preview(self):
+        try:
+            rudder = float(self.nav_sway_edit.text().strip())
+            throttle = float(self.nav_throttle_edit.text().strip())
+        except ValueError:
+            self.nav_preview_edit.setText("$NAV,0,0*00")
+            return
+        body = f"NAV,{rudder:g},{throttle:g}"
+        checksum = 0
+        for ch in body:
+            checksum ^= ord(ch)
+        self.nav_preview_edit.setText(f"${body}*{checksum:02X}")
+
+    def open_tuning_page(self):
+        self.page_stack.setCurrentIndex(1)
+
+    def open_main_page(self):
+        self.page_stack.setCurrentIndex(0)
 
     def toggle_maximize(self):
         if self.isMaximized():
@@ -1244,6 +1498,8 @@ class MainWindow(QMainWindow):
                     if channel == "GNSS":
                         self.raw_edit.setText(payload)
                         self.handle_parsed(parse_nmea(payload))
+                    elif channel == "船控" and payload.strip().upper().startswith("$BDTA"):
+                        self.handle_parsed(parse_nmea(payload))
         except queue.Empty:
             pass
 
@@ -1267,13 +1523,27 @@ class MainWindow(QMainWindow):
                 self.last_lat = None
                 self.last_lon = None
                 self.send_auto_position("FALL")
+                self.update_tuning_status()
 
         elif parsed.get("kind") == "RMC":
             self.rmc_edit.setText(parsed.get("status", "-"))
+            course = parsed.get("course")
+            try:
+                self.current_course = float(course) if course not in (None, "") else None
+            except ValueError:
+                self.current_course = None
             if lat is not None and lon is not None and parsed.get("status") == "A":
                 self.lat_edit.setText(f"{lat:.8f}")
                 self.lon_edit.setText(f"{lon:.8f}")
                 self.update_map_point(lat, lon, "RMC")
+                self.update_tuning_status()
+        elif parsed.get("kind") == "BDTA":
+            try:
+                self.current_course = float(parsed.get("heading"))
+                self.compass_widget.set_heading(self.current_course)
+                self.update_tuning_status()
+            except (TypeError, ValueError):
+                pass
 
     def closeEvent(self, event):
         self.disconnect_serial()
@@ -1291,4 +1561,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
