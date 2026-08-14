@@ -3,8 +3,12 @@ import math
 import os
 import re
 import queue
+import socket
+import struct
+import subprocess
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -23,14 +27,15 @@ except Exception:
     serial = None
     list_ports = None
 
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QIcon, QPixmap, QPainter, QPen, QBrush
+from PyQt5.QtCore import Qt, QTimer, QPoint
+from PyQt5.QtGui import QIcon, QPixmap, QPainter, QPen, QBrush, QColor, QPolygon, QImage, QPainterPath
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -40,7 +45,9 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QSlider,
@@ -60,6 +67,7 @@ RUN_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
 ASSET_DIR = RESOURCE_DIR / "assets"
 AVATAR_PATH = ASSET_DIR / "avatar.jpg"
 BACKGROUND_PATH = ASSET_DIR / "background.png"
+SMARTCAR_WAIT_IMAGE_PATH = ASSET_DIR / "smartcar_wait.jpg"
 CONFIG_PATH = RUN_DIR / "amap_config.json"
 TILE_DIR = RESOURCE_DIR / "assets" / "tiles" / "16"
 OSM_PATH = RESOURCE_DIR / "assets" / "school.osm"
@@ -68,11 +76,11 @@ AMAP_SECURITY_DEFAULT = "fb5258d15490c0e4e5cb991540f4cfed"
 
 
 class CompassWidget(QWidget):
-    """Small 360-degree compass driven by the BDTA heading message."""
+    """Dashboard-style heading gauge driven by the BDTA heading message."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.heading = None
-        self.setFixedSize(116, 116)
+        self.setFixedSize(150, 86)
 
     def set_heading(self, heading):
         try:
@@ -84,43 +92,621 @@ class CompassWidget(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        center = self.rect().center()
-        radius = min(self.width(), self.height()) // 2 - 8
-        painter.setPen(QPen(Qt.white, 2))
-        painter.setBrush(QBrush(Qt.white))
-        painter.setOpacity(0.72)
-        painter.drawEllipse(center, radius, radius)
-        painter.setOpacity(1.0)
+        rect = self.rect().adjusted(5, 4, -5, -3)
+        center = QPoint(rect.center().x(), rect.bottom() - 7)
+        radius = min(rect.width() // 2, rect.height() + 20)
 
-        painter.setPen(QPen(Qt.darkBlue, 1))
-        for degree in range(0, 360, 30):
-            angle = math.radians(degree - 90)
-            outer_x = center.x() + math.cos(angle) * (radius - 3)
-            outer_y = center.y() + math.sin(angle) * (radius - 3)
-            inner_r = radius - (12 if degree % 90 == 0 else 8)
+        painter.setPen(QPen(QColor(214, 245, 255, 150), 1))
+        painter.setBrush(QBrush(QColor(5, 24, 44, 125)))
+        painter.drawRoundedRect(rect, 12, 12)
+
+        # 油表式 180° 仪表盘：把 0~360 航向映射到左到右的半圆扫动。
+        start_deg = 200
+        span_deg = -220
+        painter.setPen(QPen(QColor(42, 157, 244, 75), 13, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(
+            center.x() - radius,
+            center.y() - radius,
+            radius * 2,
+            radius * 2,
+            start_deg * 16,
+            span_deg * 16,
+        )
+        painter.setPen(QPen(QColor(34, 211, 238, 190), 7, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(
+            center.x() - radius,
+            center.y() - radius,
+            radius * 2,
+            radius * 2,
+            start_deg * 16,
+            span_deg * 16,
+        )
+
+        for idx, degree in enumerate(range(0, 361, 30)):
+            ratio = degree / 360.0
+            gauge_deg = start_deg + span_deg * ratio
+            angle = math.radians(gauge_deg)
+            major = degree % 90 == 0
+            outer_r = radius - 1
+            inner_r = radius - (18 if major else 11)
+            outer_x = center.x() + math.cos(angle) * outer_r
+            outer_y = center.y() - math.sin(angle) * outer_r
             inner_x = center.x() + math.cos(angle) * inner_r
-            inner_y = center.y() + math.sin(angle) * inner_r
+            inner_y = center.y() - math.sin(angle) * inner_r
+            painter.setPen(QPen(QColor(255, 255, 255, 220 if major else 130), 2 if major else 1))
             painter.drawLine(int(inner_x), int(inner_y), int(outer_x), int(outer_y))
 
-        painter.setPen(QPen(Qt.darkBlue))
-        painter.drawText(center.x() - 5, center.y() - radius + 16, "N")
-        painter.drawText(center.x() + radius - 17, center.y() + 5, "E")
-        painter.drawText(center.x() - 5, center.y() + radius - 7, "S")
-        painter.drawText(center.x() - radius + 10, center.y() + 5, "W")
+        font = painter.font()
+        font.setBold(True)
+        font.setPointSize(7)
+        painter.setFont(font)
+        labels = [(0, "N"), (90, "E"), (180, "S"), (270, "W"), (360, "N")]
+        for degree, text in labels:
+            ratio = degree / 360.0
+            gauge_deg = start_deg + span_deg * ratio
+            angle = math.radians(gauge_deg)
+            lx = center.x() + math.cos(angle) * (radius - 27)
+            ly = center.y() - math.sin(angle) * (radius - 27)
+            painter.setPen(QPen(QColor("#fff36d") if text == "N" else QColor("#dff7ff")))
+            painter.drawText(int(lx) - 4, int(ly) + 4, text)
+
+        if self.heading is not None:
+            gauge_deg = start_deg + span_deg * ((self.heading % 360.0) / 360.0)
+            angle = math.radians(gauge_deg)
+            tip_x = center.x() + math.cos(angle) * (radius - 22)
+            tip_y = center.y() - math.sin(angle) * (radius - 22)
+            tail_x = center.x() - math.cos(angle) * 11
+            tail_y = center.y() + math.sin(angle) * 11
+            painter.setPen(QPen(QColor("#ff4d6d"), 4, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(int(tail_x), int(tail_y), int(tip_x), int(tip_y))
+            painter.setPen(QPen(QColor(255, 255, 255, 210), 1))
+            painter.setBrush(QBrush(QColor("#ff4d6d")))
+            painter.drawEllipse(center, 5, 5)
+            painter.setPen(QPen(QColor("#ffffff")))
+            painter.drawText(rect.left() + 9, rect.bottom() - 6, f"航向 {self.heading:.1f}°")
+        else:
+            painter.setPen(QPen(QColor("#dff7ff")))
+            painter.drawText(rect.left() + 9, rect.bottom() - 6, "航向 --.-°")
+
+
+class CircularCompassWidget(QWidget):
+    """360-degree circular compass for the attitude area."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.heading = None
+        self.setMinimumSize(170, 170)
+
+    def set_heading(self, heading):
+        try:
+            self.heading = float(heading) % 360.0
+        except (TypeError, ValueError):
+            self.heading = None
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect().adjusted(10, 10, -10, -10)
+        center = rect.center()
+        radius = min(rect.width(), rect.height()) // 2 - 4
+
+        painter.setPen(QPen(QColor(214, 245, 255, 165), 2))
+        painter.setBrush(QBrush(QColor(5, 24, 44, 120)))
+        painter.drawEllipse(center, radius, radius)
+        painter.setPen(QPen(QColor(88, 203, 255, 95), 1))
+        painter.drawEllipse(center, radius - 13, radius - 13)
+        painter.drawEllipse(center, radius - 30, radius - 30)
+
+        for degree in range(0, 360, 10):
+            angle = math.radians(degree - 90)
+            major = degree % 90 == 0
+            middle = degree % 30 == 0
+            outer = radius - 4
+            inner = radius - (18 if major else 12 if middle else 7)
+            painter.setPen(QPen(QColor(255, 255, 255, 225 if major else 145), 2 if major else 1))
+            painter.drawLine(
+                int(center.x() + math.cos(angle) * inner),
+                int(center.y() + math.sin(angle) * inner),
+                int(center.x() + math.cos(angle) * outer),
+                int(center.y() + math.sin(angle) * outer),
+            )
+
+        font = painter.font()
+        font.setBold(True)
+        font.setPointSize(10)
+        painter.setFont(font)
+        painter.setPen(QPen(QColor("#fff36d")))
+        painter.drawText(center.x() - 6, center.y() - radius + 26, "N")
+        painter.setPen(QPen(QColor("#dff7ff")))
+        painter.drawText(center.x() + radius - 26, center.y() + 5, "E")
+        painter.drawText(center.x() - 6, center.y() + radius - 14, "S")
+        painter.drawText(center.x() - radius + 17, center.y() + 5, "W")
 
         if self.heading is not None:
             angle = math.radians(self.heading - 90)
-            tip_x = center.x() + math.cos(angle) * (radius - 18)
-            tip_y = center.y() + math.sin(angle) * (radius - 18)
-            painter.setPen(QPen(Qt.red, 3))
-            painter.drawLine(center.x(), center.y(), int(tip_x), int(tip_y))
-            painter.setBrush(QBrush(Qt.red))
-            painter.drawEllipse(center, 4, 4)
-            painter.setPen(QPen(Qt.darkBlue))
-            painter.drawText(8, self.height() - 4, f"{self.heading:.1f}°")
+            tip_x = center.x() + math.cos(angle) * (radius - 24)
+            tip_y = center.y() + math.sin(angle) * (radius - 24)
+            tail_x = center.x() - math.cos(angle) * 18
+            tail_y = center.y() - math.sin(angle) * 18
+            left_x = center.x() + math.cos(angle + 2.55) * 13
+            left_y = center.y() + math.sin(angle + 2.55) * 13
+            right_x = center.x() + math.cos(angle - 2.55) * 13
+            right_y = center.y() + math.sin(angle - 2.55) * 13
+            painter.setPen(QPen(QColor("#ff4d6d"), 2))
+            painter.setBrush(QBrush(QColor("#ff4d6d")))
+            painter.drawPolygon(QPolygon([
+                QPoint(int(tip_x), int(tip_y)),
+                QPoint(int(left_x), int(left_y)),
+                QPoint(int(tail_x), int(tail_y)),
+                QPoint(int(right_x), int(right_y)),
+            ]))
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.drawEllipse(center, 5, 5)
+            painter.setPen(QPen(QColor("#ffffff")))
+            painter.drawText(rect.left() + 12, rect.bottom() - 8, f"{self.heading:.1f}°")
         else:
-            painter.setPen(QPen(Qt.darkGray))
-            painter.drawText(8, self.height() - 4, "--.-°")
+            painter.setPen(QPen(QColor("#dff7ff")))
+            painter.drawText(rect.left() + 12, rect.bottom() - 8, "--.-°")
+
+
+class AttitudeWidget(QWidget):
+    """Realtime attitude/heading panel for the model tuning page."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.current_heading = None
+        self.target_heading = 0.0
+        self.angle_error = 0.0
+        self.pid_output = 0.0
+        self.view_yaw = -35.0
+        self.view_pitch = 24.0
+        self.drag_pos = None
+        self.anim_frame = 0
+        self.setMinimumSize(460, 260)
+        self.setMouseTracking(True)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.next_frame)
+        self.timer.start(80)
+
+    def next_frame(self):
+        self.anim_frame = (self.anim_frame + 1) % 360
+        self.update()
+
+    def set_values(self, current_heading, target_heading, angle_error, pid_output):
+        self.current_heading = current_heading
+        self.target_heading = target_heading % 360.0
+        self.angle_error = angle_error
+        self.pid_output = pid_output
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_pos = event.pos()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.drag_pos is not None and event.buttons() & Qt.LeftButton:
+            dx = event.pos().x() - self.drag_pos.x()
+            dy = event.pos().y() - self.drag_pos.y()
+            self.view_yaw += dx * 0.6
+            self.view_pitch = max(-70.0, min(70.0, self.view_pitch + dy * 0.45))
+            self.drag_pos = event.pos()
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self.drag_pos = None
+        event.accept()
+
+    def _project(self, point, center, scale):
+        x, y, z = point
+        yaw = math.radians(self.view_yaw)
+        pitch = math.radians(self.view_pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+
+        x1 = x * cy + z * sy
+        z1 = -x * sy + z * cy
+        y1 = y * cp - z1 * sp
+        z2 = y * sp + z1 * cp
+
+        depth = 420.0
+        factor = depth / (depth + z2 * scale * 0.55)
+        sx = center[0] + x1 * scale * factor
+        sy2 = center[1] - y1 * scale * factor
+        return sx, sy2, z2
+
+    def _rotate_model(self, point):
+        x, y, z = point
+        heading = float(self.current_heading) if self.current_heading is not None else 0.0
+        yaw = math.radians(heading)
+        roll = math.radians(max(-28.0, min(28.0, self.pid_output * 0.18)))
+        pitch = math.radians(math.sin(self.anim_frame / 18.0) * 3.0)
+
+        # yaw around Y
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        x, z = x * cy + z * sy, -x * sy + z * cy
+        # pitch around X
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        y, z = y * cp - z * sp, y * sp + z * cp
+        # roll around Z
+        cr, sr = math.cos(roll), math.sin(roll)
+        x, y = x * cr - y * sr, x * sr + y * cr
+        return x, y, z
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect().adjusted(12, 12, -12, -12)
+        painter.setPen(QPen(QColor(255, 255, 255, 80), 1))
+        painter.setBrush(QBrush(QColor(6, 31, 54, 80)))
+        painter.drawRoundedRect(rect, 14, 14)
+
+        center = (rect.left() + rect.width() * 0.62, rect.top() + rect.height() * 0.57)
+        scale = min(rect.width(), rect.height()) * 0.34
+
+        # Water/grid plane.
+        painter.setPen(QPen(QColor(180, 235, 255, 75), 1))
+        for i in range(-4, 5):
+            a = self._project((-1.2, -0.45, i * 0.25), center, scale)
+            b = self._project((1.2, -0.45, i * 0.25), center, scale)
+            painter.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+            a = self._project((i * 0.25, -0.45, -1.2), center, scale)
+            b = self._project((i * 0.25, -0.45, 1.2), center, scale)
+            painter.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+
+        # Simple 3D boat/airframe points. Nose points to +Z before heading rotation.
+        pts = {
+            "nose": (0, 0.06, 1.05),
+            "tail": (0, 0.02, -0.82),
+            "left": (-0.42, 0, -0.10),
+            "right": (0.42, 0, -0.10),
+            "top": (0, 0.22, -0.08),
+            "keel": (0, -0.18, -0.05),
+        }
+        projected = {k: self._project(self._rotate_model(v), center, scale) for k, v in pts.items()}
+
+        faces = [
+            ("top", "left", "nose", QColor(59, 130, 246, 185)),
+            ("top", "nose", "right", QColor(14, 165, 233, 190)),
+            ("keel", "nose", "left", QColor(244, 114, 182, 135)),
+            ("keel", "right", "nose", QColor(34, 211, 238, 130)),
+            ("tail", "left", "top", QColor(255, 255, 255, 110)),
+            ("tail", "top", "right", QColor(255, 255, 255, 95)),
+        ]
+        for a, b, c, color in sorted(faces, key=lambda f: sum(projected[k][2] for k in f[:3]) / 3):
+            painter.setPen(QPen(QColor(255, 255, 255, 140), 1))
+            painter.setBrush(QBrush(color))
+            painter.drawPolygon(QPolygon([
+                QPoint(int(projected[a][0]), int(projected[a][1])),
+                QPoint(int(projected[b][0]), int(projected[b][1])),
+                QPoint(int(projected[c][0]), int(projected[c][1])),
+            ]))
+
+        # Target heading arrow on the plane.
+        target_rad = math.radians(self.target_heading)
+        arrow_start = self._project((0, -0.42, 0), center, scale)
+        arrow_end = self._project((math.sin(target_rad) * 1.05, -0.42, math.cos(target_rad) * 1.05), center, scale)
+        painter.setPen(QPen(QColor("#22c55e"), 4))
+        painter.drawLine(int(arrow_start[0]), int(arrow_start[1]), int(arrow_end[0]), int(arrow_end[1]))
+        painter.drawText(int(arrow_end[0]) + 6, int(arrow_end[1]) - 6, "目标航向")
+
+        heading_text = f"{float(self.current_heading) % 360.0:.1f}°" if self.current_heading is not None else "--.-°"
+
+        painter.setPen(QPen(QColor("#ffffff")))
+        painter.drawText(rect.left() + 12, rect.top() + 22, "3D实时姿态变化")
+        painter.setPen(QPen(QColor("#ef4444")))
+        painter.drawText(rect.left() + 12, rect.top() + 44, f"当前航向: {heading_text}")
+        painter.setPen(QPen(QColor("#22c55e")))
+        painter.drawText(rect.left() + 12, rect.top() + 66, f"目标航向: {self.target_heading:.1f}°")
+        painter.setPen(QPen(QColor("#fff36d")))
+        painter.drawText(rect.left() + 12, rect.top() + 88, f"误差: {self.angle_error:.2f}°  PID: {self.pid_output:.2f}")
+        painter.setPen(QPen(QColor("#dff7ff")))
+        painter.drawText(rect.left() + 12, rect.bottom() - 12, "按住鼠标左键拖动可转换视角")
+
+
+class SmartCarScopeWidget(QWidget):
+    """VOFA-like lightweight multi-channel scope for smart-car tuning."""
+    COLORS = [
+        "#00F5FF",  # CH1 cyan
+        "#FFE600",  # CH2 yellow
+        "#FF4FD8",  # CH3 pink
+        "#39FF14",  # CH4 green
+        "#FF3B30",  # CH5 red
+        "#B388FF",  # CH6 purple
+        "#FF9F0A",  # CH7 orange
+        "#FFFFFF",  # CH8 white
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(260)
+        self.channels = []
+        self.max_points = 2400
+        self.view_points = 420
+        self.visible_channels = [True] * 8
+
+    def add_sample(self, values):
+        if not values:
+            return
+        while len(self.channels) < len(values):
+            self.channels.append([])
+        for index, value in enumerate(values):
+            self.channels[index].append(float(value))
+            self.channels[index] = self.channels[index][-self.max_points:]
+        self.update()
+
+    def clear(self):
+        self.channels = []
+        self.update()
+
+    def set_channel_visible(self, index, visible):
+        while len(self.visible_channels) <= index:
+            self.visible_channels.append(True)
+        self.visible_channels[index] = bool(visible)
+        self.update()
+
+    def wheelEvent(self, event):
+        if event.angleDelta().y() > 0:
+            self.view_points = max(80, int(self.view_points * 0.82))
+        else:
+            self.view_points = min(self.max_points, int(self.view_points * 1.22))
+        self.update()
+        event.accept()
+
+    @staticmethod
+    def make_smooth_path(points):
+        path = QPainterPath()
+        if not points:
+            return path
+        path.moveTo(points[0][0], points[0][1])
+        if len(points) == 2:
+            path.lineTo(points[1][0], points[1][1])
+            return path
+        for index in range(1, len(points)):
+            p0 = points[index - 2] if index >= 2 else points[index - 1]
+            p1 = points[index - 1]
+            p2 = points[index]
+            p3 = points[index + 1] if index + 1 < len(points) else p2
+            c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+            c1y = p1[1] + (p2[1] - p0[1]) / 6.0
+            c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+            c2y = p2[1] - (p3[1] - p1[1]) / 6.0
+            path.cubicTo(c1x, c1y, c2x, c2y, p2[0], p2[1])
+        return path
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect().adjusted(14, 18, -14, -24)
+        painter.fillRect(self.rect(), QBrush(Qt.transparent))
+
+        painter.setPen(QPen(QColor(180, 240, 255, 130), 2))
+        painter.setBrush(QBrush(QColor(2, 12, 28, 170)))
+        painter.drawRoundedRect(self.rect().adjusted(3, 3, -3, -3), 12, 12)
+
+        painter.setPen(QPen(QColor(125, 211, 252, 120), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect.adjusted(-1, -1, 1, 1), 6, 6)
+
+        painter.setPen(QPen(QColor(125, 211, 252, 72), 1))
+        for i in range(5):
+            y = rect.top() + rect.height() * i / 4
+            painter.drawLine(rect.left(), int(y), rect.right(), int(y))
+        for i in range(7):
+            x = rect.left() + rect.width() * i / 6
+            painter.drawLine(int(x), rect.top(), int(x), rect.bottom())
+
+        visible_data = [
+            channel[-self.view_points:]
+            for index, channel in enumerate(self.channels)
+            if index < len(self.visible_channels) and self.visible_channels[index]
+        ]
+        all_values = [v for channel in visible_data for v in channel]
+        if not all_values:
+            painter.setPen(QPen(QColor("#E0F7FF")))
+            painter.drawText(rect.left() + 12, rect.top() + 24, "等待智能车数据，滚轮可缩放曲线窗口")
+            return
+        min_v = min(all_values)
+        max_v = max(all_values)
+        if abs(max_v - min_v) < 0.001:
+            max_v += 1.0
+            min_v -= 1.0
+        padding = (max_v - min_v) * 0.08
+        max_v += padding
+        min_v -= padding
+        if min_v < 0 < max_v:
+            zero_y = rect.bottom() - (0 - min_v) / (max_v - min_v) * rect.height()
+            painter.setPen(QPen(QColor(255, 255, 255, 115), 2, Qt.DashLine))
+            painter.drawLine(rect.left(), int(zero_y), rect.right(), int(zero_y))
+
+        painter.setPen(QPen(QColor("#E0F7FF")))
+        painter.drawText(rect.left(), rect.top() - 2, f"MAX {max_v:.2f}   VIEW {self.view_points}")
+        painter.drawText(rect.left(), rect.bottom() + 14, f"MIN {min_v:.2f}")
+
+        for channel_index, values in enumerate(self.channels):
+            if channel_index >= len(self.visible_channels) or not self.visible_channels[channel_index]:
+                continue
+            values = values[-self.view_points:]
+            if len(values) < 2:
+                continue
+            step = rect.width() / max(1, self.view_points - 1)
+            start = self.view_points - len(values)
+            last_x = rect.left() + start * step
+            last_y = rect.bottom() - (values[0] - min_v) / (max_v - min_v) * rect.height()
+            color = QColor(self.COLORS[channel_index % len(self.COLORS)])
+            glow = QColor(color)
+            glow.setAlpha(75)
+            painter.setPen(QPen(glow, 7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            points = []
+            points.append((last_x, last_y))
+            for i, value in enumerate(values[1:], 1):
+                x = rect.left() + (start + i) * step
+                y = rect.bottom() - (value - min_v) / (max_v - min_v) * rect.height()
+                points.append((x, y))
+            smooth_path = self.make_smooth_path(points)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(smooth_path)
+            end_x, end_y = points[-1]
+            painter.setPen(QPen(QColor(255, 255, 255, 180), 1))
+            painter.setBrush(QBrush(color))
+            painter.drawEllipse(int(end_x - 4), int(end_y - 4), 8, 8)
+
+        legend_x = rect.right() - 172
+        legend_h = min(8, len(self.channels)) * 18 + 10
+        painter.setPen(QPen(QColor(125, 211, 252, 95), 1))
+        painter.setBrush(QBrush(QColor(0, 0, 0, 90)))
+        painter.drawRoundedRect(legend_x - 8, rect.top() + 6, 164, max(34, legend_h), 8, 8)
+        for channel_index, values in enumerate(self.channels[:8]):
+            if channel_index >= len(self.visible_channels) or not self.visible_channels[channel_index]:
+                continue
+            color = self.COLORS[channel_index % len(self.COLORS)]
+            painter.setPen(QPen(QColor(color), 3))
+            painter.drawText(legend_x, rect.top() + 18 + channel_index * 18,
+                             f"CH{channel_index + 1}: {values[-1]:.3f}" if values else f"CH{channel_index + 1}: -")
+
+
+class ImageInspectLabel(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.source_image = None
+        self.marker = None
+        self.info_callback = None
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(760, 520)
+        self.setStyleSheet(
+            "background: #061426; color: #e0f7ff; "
+            "border: 1px solid rgba(75,139,170,105); border-radius: 7px;"
+        )
+
+    def set_image(self, image):
+        self.source_image = image.copy() if image is not None and not image.isNull() else None
+        self.marker = None
+        self.update()
+
+    def image_draw_rect(self):
+        if self.source_image is None or self.source_image.isNull():
+            return None
+        image_w = self.source_image.width()
+        image_h = self.source_image.height()
+        if image_w <= 0 or image_h <= 0:
+            return None
+        scale = min(self.width() / image_w, self.height() / image_h)
+        draw_w = image_w * scale
+        draw_h = image_h * scale
+        left = (self.width() - draw_w) / 2
+        top = (self.height() - draw_h) / 2
+        return left, top, draw_w, draw_h, scale
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton or self.source_image is None:
+            return
+        draw = self.image_draw_rect()
+        if not draw:
+            return
+        left, top, draw_w, draw_h, scale = draw
+        if not (left <= event.x() <= left + draw_w and top <= event.y() <= top + draw_h):
+            return
+        x = int((event.x() - left) / scale)
+        y = int((event.y() - top) / scale)
+        x = max(0, min(self.source_image.width() - 1, x))
+        y = max(0, min(self.source_image.height() - 1, y))
+        self.marker = (x, y)
+        color = QColor(self.source_image.pixel(x, y))
+        if color.red() == color.green() == color.blue():
+            value_text = f"灰度={color.red()}"
+        else:
+            value_text = f"RGB=({color.red()},{color.green()},{color.blue()})"
+        if self.info_callback:
+            self.info_callback(f"O=(0,0)  X={x}  Y={y}  {value_text}")
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QBrush(QColor("#061426")))
+        if self.source_image is None or self.source_image.isNull():
+            painter.setPen(QPen(QColor("#e0f7ff")))
+            painter.drawText(self.rect(), Qt.AlignCenter, "暂无图像\n先连接智能车并接收摄像头数据")
+            return
+        draw = self.image_draw_rect()
+        if not draw:
+            return
+        left, top, draw_w, draw_h, scale = draw
+        pix = QPixmap.fromImage(self.source_image)
+        painter.drawPixmap(int(left), int(top), int(draw_w), int(draw_h), pix)
+        painter.setPen(QPen(QColor(125, 211, 252, 150), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(int(left), int(top), int(draw_w), int(draw_h))
+
+        # Image coordinates use the top-left pixel as the origin: X grows right,
+        # Y grows down. Keep the marker inside the image even when it is scaled.
+        axis_len = max(26, min(76, int(34 * scale)))
+        origin_x = int(left)
+        origin_y = int(top)
+        painter.setPen(QPen(QColor("#ffd166"), 2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(origin_x, origin_y, origin_x + axis_len, origin_y)
+        painter.drawLine(origin_x, origin_y, origin_x, origin_y + axis_len)
+        painter.setPen(QPen(QColor("#fff3c4"), 1))
+        painter.drawText(origin_x + 5, origin_y + 14, "O(0,0)")
+        painter.drawText(origin_x + axis_len + 4, origin_y + 5, "X")
+        painter.drawText(origin_x + 5, origin_y + axis_len + 15, "Y")
+        if self.marker:
+            x, y = self.marker
+            sx = left + x * scale
+            sy = top + y * scale
+            painter.setPen(QPen(QColor("#ff2d55"), 2))
+            painter.drawLine(int(sx - 14), int(sy), int(sx + 14), int(sy))
+            painter.drawLine(int(sx), int(sy - 14), int(sx), int(sy + 14))
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.setBrush(QBrush(QColor("#ff2d55")))
+            painter.drawEllipse(int(sx - 4), int(sy - 4), 8, 8)
+
+
+class ImageInspectDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("智能车图像放大查看")
+        self.resize(980, 720)
+        self.setMinimumSize(820, 600)
+        self.setStyleSheet(
+            "QDialog { background: #071a2d; color: #e8f7ff; "
+            "border: 1px solid rgba(66, 125, 157, 130); border-radius: 8px; }"
+            "QLabel#inspectTitle { color: #f3fbff; font-size: 17px; font-weight: 800; }"
+            "QLabel#inspectHint { color: #9fc5d8; font-size: 12px; }"
+            "QLabel#pixelInfo { color: #f4fbff; background: #0b2941; "
+            "border: 1px solid rgba(56, 125, 157, 150); border-radius: 6px; "
+            "padding: 8px 12px; font-size: 15px; font-weight: 800; }"
+            "QPushButton { color: #e8f7ff; background: #123b59; border: 1px solid #2b7394; "
+            "border-radius: 6px; padding: 6px 14px; }"
+            "QPushButton:hover { background: #185377; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(7)
+
+        heading = QHBoxLayout()
+        title = QLabel("智能车图像查看")
+        title.setObjectName("inspectTitle")
+        hint = QLabel("左上角为原点 O=(0,0)，向右为 X，向下为 Y；点击图像查看像素值")
+        hint.setObjectName("inspectHint")
+        heading.addWidget(title)
+        heading.addSpacing(14)
+        heading.addWidget(hint)
+        heading.addStretch(1)
+        layout.addLayout(heading)
+
+        self.info_label = QLabel("O=(0,0)  X=--  Y=--  灰度=--")
+        self.info_label.setObjectName("pixelInfo")
+        self.info_label.setMinimumHeight(38)
+        self.info_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.image_label = ImageInspectLabel()
+        self.image_label.info_callback = self.info_label.setText
+        layout.addWidget(self.info_label)
+        layout.addWidget(self.image_label, 1)
+
+    def set_image(self, image):
+        self.image_label.set_image(image)
 
 
 class OfflineMapWidget(QWidget):
@@ -314,6 +900,39 @@ def parse_nmea(line: str):
     if not parts:
         return None
 
+    if parts[0].upper() == "TX":
+        return {
+            "raw": line,
+            "type": "TX",
+            "kind": "TX",
+            "payload": ",".join(parts[1:]),
+        }
+
+    if parts[0].upper() == "PWM":
+        return {
+            "raw": line,
+            "type": "PWM",
+            "kind": "PWM_ECHO",
+            "cmd": parts[1] if len(parts) > 1 else "",
+        }
+
+    if parts[0].upper() == "PWMSTAT" and len(parts) >= 8:
+        try:
+            return {
+                "raw": line,
+                "type": "PWMSTAT",
+                "kind": "PWMSTAT",
+                "lat": float(parts[1]),
+                "lon": float(parts[2]),
+                "heading": float(parts[3]),
+                "steer_pwm": parts[4],
+                "throttle_pwm": parts[5],
+                "enable": parts[6],
+                "flag": parts[7],
+            }
+        except ValueError:
+            return {"raw": line, "type": "PWMSTAT", "kind": "PWMSTAT"}
+
     msg_type = parts[0][-3:]
     result = {"raw": line, "type": msg_type}
 
@@ -348,6 +967,279 @@ def parse_nmea(line: str):
         return result
 
     return result
+
+
+def parse_smartcar_values(line: str):
+    """Parse VOFA/FireWater-like numeric channels from CSV text."""
+    text = line.strip()
+    if not text:
+        return None
+    if text.startswith("$"):
+        body = text[1:].split("*", 1)[0]
+        parts = body.split(",")
+        if not parts:
+            return None
+        tag = parts[0].upper()
+        if tag in ("CAR", "VOFA", "DATA"):
+            parts = parts[1:]
+        else:
+            return None
+    else:
+        parts = re.split(r"[,\s]+", text)
+    values = []
+    for part in parts:
+        if part == "":
+            continue
+        try:
+            values.append(float(part))
+        except ValueError:
+            return None
+    return values if values else None
+
+
+def parse_seekfree_oscilloscope_frames(buffer: bytes):
+    """Parse SeekFree assistant oscilloscope frames.
+
+    Frame sent by seekfree_assistant_oscilloscope_send:
+    0xAA, checksum, 0x10, channel_count, data_type, reserve[3], float data...
+    checksum = sum(all bytes with checksum byte treated as 0) & 0xFF.
+    """
+    frames = []
+    pos = 0
+    while True:
+        start = buffer.find(b"\xAA", pos)
+        if start < 0:
+            return frames, b""
+        if len(buffer) - start < 7:
+            return frames, buffer[start:]
+
+        cmd = buffer[start + 2]
+        if cmd != 0x10:
+            pos = start + 1
+            continue
+
+        channel_count = buffer[start + 3]
+        if not (1 <= channel_count <= 16):
+            pos = start + 1
+            continue
+
+        frame_len = 7 + channel_count * 4
+        if len(buffer) - start < frame_len:
+            return frames, buffer[start:]
+
+        frame = buffer[start:start + frame_len]
+        checksum = frame[1]
+        calc = (frame[0] + sum(frame[2:])) & 0xFF
+        if checksum != calc:
+            pos = start + 1
+            continue
+
+        values = []
+        data = frame[7:]
+        for index in range(channel_count):
+            raw = data[index * 4:index * 4 + 4]
+            # 逐飞 TC264 默认小端 float；如果以后接 STC 大端，再在这里补切换。
+            values.append(struct.unpack("<f", raw)[0])
+        frames.append(values)
+        pos = start + frame_len
+
+
+def parse_seekfree_binary_frames(buffer: bytes):
+    """Parse SeekFree assistant binary frames for smart-car page.
+
+    Supported:
+    - 0xAA/0x10 oscilloscope float channels
+    - 0xAA/0x02 camera grayscale/RGB565/binary image
+    """
+    events = []
+    pos = 0
+    while True:
+        start = buffer.find(b"\xAA", pos)
+        if start < 0:
+            return events, b""
+        if len(buffer) - start < 4:
+            return events, buffer[start:]
+
+        # STC32G144K 新版逐飞助手协议：
+        # AA, function(02), camera_type, length, width(BE), height(BE)
+        # 图像头共 8 字节，后面直接跟图像数据，无额外校验字节。
+        if buffer[start + 1] == 0x02:
+            if len(buffer) - start < 8:
+                return events, buffer[start:]
+            camera_field = buffer[start + 2]
+            header_length = buffer[start + 3]
+            width_be = (buffer[start + 4] << 8) | buffer[start + 5]
+            height_be = (buffer[start + 6] << 8) | buffer[start + 7]
+            width_le = buffer[start + 4] | (buffer[start + 5] << 8)
+            height_le = buffer[start + 6] | (buffer[start + 7] << 8)
+            # STC32/C251 工程实际 TCP 流里宽高是 BC 00 / 78 00，即小端；
+            # 部分逐飞库资料/平台可能表现为大端，所以这里自动兼容两种。
+            if 0 < width_le <= 1000 and 0 < height_le <= 1000:
+                width, height = width_le, height_le
+                endian = "LE"
+            else:
+                width, height = width_be, height_be
+                endian = "BE"
+            camera_type = (camera_field >> 5) & 0x07
+            has_image = not bool(camera_field & 0x10)
+            if header_length < 8 or width <= 0 or height <= 0 or width > 1000 or height > 1000:
+                pos = start + 1
+                continue
+            if camera_type == 1:
+                image_size = (width * height) // 8
+            elif camera_type == 3:
+                image_size = width * height * 2
+            else:
+                image_size = width * height
+            if not has_image:
+                frame_len = 8
+            else:
+                frame_len = 8 + image_size
+            if len(buffer) - start < frame_len:
+                return events, buffer[start:]
+            if has_image:
+                events.append(("image", {
+                    "camera_type": camera_type,
+                    "data_type": 0,
+                    "width": width,
+                    "height": height,
+                    "data": buffer[start + 8:start + frame_len],
+                    "protocol": "stc32",
+                    "endian": endian,
+                }))
+            pos = start + frame_len
+            continue
+
+        # TC264/旧版协议：
+        # AA, checksum, command(10/02), ...
+        if len(buffer) - start < 7:
+            return events, buffer[start:]
+        cmd = buffer[start + 2]
+        if cmd == 0x10:
+            channel_count = buffer[start + 3]
+            if not (1 <= channel_count <= 16):
+                pos = start + 1
+                continue
+            frame_len = 7 + channel_count * 4
+            if len(buffer) - start < frame_len:
+                return events, buffer[start:]
+            frame = buffer[start:start + frame_len]
+            checksum = frame[1]
+            calc = (frame[0] + sum(frame[2:])) & 0xFF
+            if checksum != calc:
+                pos = start + 1
+                continue
+            data = frame[7:]
+            values = [struct.unpack("<f", data[i * 4:i * 4 + 4])[0] for i in range(channel_count)]
+            events.append(("values", values))
+            pos = start + frame_len
+            continue
+
+        if cmd == 0x02:
+            if len(buffer) - start < 10:
+                return events, buffer[start:]
+            camera_type = buffer[start + 3]
+            width = buffer[start + 4] | (buffer[start + 5] << 8)
+            height = buffer[start + 6] | (buffer[start + 7] << 8)
+            data_type = buffer[start + 8]
+            if width <= 0 or height <= 0 or width > 1000 or height > 1000:
+                pos = start + 1
+                continue
+            if camera_type == 0x03:
+                image_size = width * height * 2
+            elif camera_type == 0x01:
+                image_size = (width * height) // 8
+            else:
+                image_size = width * height
+            frame_len = 10 + image_size
+            if len(buffer) - start < frame_len:
+                return events, buffer[start:]
+            frame = buffer[start:start + frame_len]
+            checksum = frame[1]
+            calc = (frame[0] + sum(frame[2:10])) & 0xFF
+            if checksum != calc:
+                pos = start + 1
+                continue
+            image_data = frame[10:]
+            events.append(("image", {
+                "camera_type": camera_type,
+                "data_type": data_type,
+                "width": width,
+                "height": height,
+                "data": image_data,
+            }))
+            pos = start + frame_len
+            continue
+
+        pos = start + 1
+
+
+def make_seekfree_debug_param_frame(channel_index: int, value: float) -> bytes:
+    """Build one SeekFree assistant debug-param frame: 0x55, sum, 0x20, channel, float."""
+    channel = max(1, min(255, int(channel_index)))
+    body = bytes([0x55, 0x00, 0x20, channel]) + struct.pack("<f", float(value))
+    checksum = sum(body) & 0xFF
+    return bytes([0x55, checksum, 0x20, channel]) + body[4:]
+
+
+def get_local_ipv4_addresses():
+    addresses = []
+    seen = set()
+
+    def add_ip(ip, name=""):
+        if not ip or ip.startswith("127.") or ip in seen:
+            return
+        parts = ip.split(".")
+        if len(parts) != 4:
+            return
+        try:
+            nums = [int(p) for p in parts]
+        except ValueError:
+            return
+        if any(n < 0 or n > 255 for n in nums):
+            return
+        seen.add(ip)
+        score = 0
+        text = f"{name} {ip}".lower()
+        if "wi-fi" in text or "wlan" in text or "wireless" in text or "无线" in text:
+            score -= 30
+        if ip.startswith("192.168.220."):
+            score -= 25
+        elif ip.startswith("192.168."):
+            score -= 15
+        elif ip.startswith("10.") or ip.startswith("172."):
+            score -= 8
+        addresses.append((score, ip, name))
+
+    try:
+        host = socket.gethostname()
+        for item in socket.getaddrinfo(host, None, socket.AF_INET):
+            add_ip(item[4][0], "本机")
+    except Exception:
+        pass
+
+    if sys.platform.startswith("win"):
+        try:
+            output = subprocess.check_output(
+                ["ipconfig"],
+                text=True,
+                encoding="gbk",
+                errors="ignore",
+                timeout=2,
+            )
+            current_name = ""
+            for raw_line in output.splitlines():
+                line = raw_line.strip()
+                if line and not raw_line.startswith(" "):
+                    current_name = line.rstrip(":")
+                match = re.search(r"IPv4.*?:\s*([0-9]+(?:\.[0-9]+){3})", line)
+                if match:
+                    add_ip(match.group(1), current_name)
+        except Exception:
+            pass
+
+    addresses.sort(key=lambda item: (item[0], item[1]))
+    return [(ip, name) for _score, ip, name in addresses]
 
 
 def load_config():
@@ -776,6 +1668,7 @@ class SerialWorker:
         self.stop_event = threading.Event()
         self.thread = None
         self.ser = None
+        self.binary_buf = b""
 
     def start(self):
         self.stop_event.clear()
@@ -795,7 +1688,34 @@ class SerialWorker:
             raise RuntimeError("串口未连接")
         self.ser.write(data)
 
+    def emit_serial_frames(self, text):
+        frames = []
+        for ch in text:
+            if ch == "$":
+                if getattr(self, "text_buf", "").strip():
+                    frames.append(self.text_buf.strip())
+                self.text_buf = "$"
+            elif ch in "\r\n":
+                if getattr(self, "text_buf", "").strip():
+                    frames.append(self.text_buf.strip())
+                self.text_buf = ""
+            else:
+                self.text_buf += ch
+        for frame in frames:
+            if frame:
+                self.queue_out.put(("line", self.channel, frame))
+
+    def emit_binary_frames(self, data):
+        self.binary_buf += data
+        events, self.binary_buf = parse_seekfree_binary_frames(self.binary_buf)
+        for event_type, payload in events:
+            if event_type == "values":
+                self.queue_out.put(("smartcar_values", self.channel, payload))
+            elif event_type == "image":
+                self.queue_out.put(("smartcar_image", self.channel, payload))
+
     def run(self):
+        connected = False
         try:
             self.ser = serial.Serial(self.port, self.baud, timeout=0.2)
         except Exception as e:
@@ -803,7 +1723,7 @@ class SerialWorker:
             return
 
         self.queue_out.put(("status", self.channel, f"已连接 {self.port} @ {self.baud}"))
-        buf = b""
+        self.text_buf = ""
         while not self.stop_event.is_set():
             try:
                 data = self.ser.read(256)
@@ -814,14 +1734,151 @@ class SerialWorker:
             if not data:
                 continue
 
-            buf += data
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                line = raw.decode("ascii", errors="ignore").strip("\r")
-                if line:
-                    self.queue_out.put(("line", self.channel, line))
+            self.queue_out.put(("raw_bytes", self.channel, data))
+            self.emit_binary_frames(data)
+            self.emit_serial_frames(data.decode("ascii", errors="ignore"))
 
         self.queue_out.put(("status", self.channel, "已断开"))
+
+
+class SmartCarNetReceiver:
+    def __init__(self, mode, sock, queue_out):
+        self.mode = mode
+        self.sock = sock
+        self.queue_out = queue_out
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.text_buf = ""
+        self.binary_buf = b""
+
+    def start(self):
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def emit_text_frames(self, text):
+        frames = []
+        for ch in text:
+            if ch == "$":
+                if self.text_buf.strip():
+                    frames.append(self.text_buf.strip())
+                self.text_buf = "$"
+            elif ch in "\r\n":
+                if self.text_buf.strip():
+                    frames.append(self.text_buf.strip())
+                self.text_buf = ""
+            else:
+                self.text_buf += ch
+        for frame in frames:
+            if frame:
+                self.queue_out.put(("line", "CAR", frame))
+
+    def emit_binary_frames(self, data):
+        self.binary_buf += data
+        events, self.binary_buf = parse_seekfree_binary_frames(self.binary_buf)
+        for event_type, payload in events:
+            if event_type == "values":
+                self.queue_out.put(("smartcar_values", "CAR", payload))
+            elif event_type == "image":
+                self.queue_out.put(("smartcar_image", "CAR", payload))
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                if self.mode == "TCP":
+                    data = self.sock.recv(2048)
+                    if not data:
+                        break
+                else:
+                    data, _addr = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            except Exception as e:
+                self.queue_out.put(("error", "CAR", f"{self.mode}读取失败: {e}"))
+                break
+            self.queue_out.put(("raw_bytes", "CAR", data))
+            self.emit_binary_frames(data)
+            self.emit_text_frames(data.decode("ascii", errors="ignore"))
+        self.queue_out.put(("status", "CAR", f"{self.mode}接收已停止"))
+
+
+class SmartCarTcpListener:
+    def __init__(self, ip, port, queue_out):
+        self.ip = ip
+        self.port = port
+        self.queue_out = queue_out
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.server_sock = None
+
+    def start(self):
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.server_sock:
+            try:
+                self.server_sock.close()
+            except Exception:
+                pass
+
+    def run(self):
+        connected = False
+        try:
+            self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bind_ip = self.ip.strip() if self.ip else ""
+            if bind_ip in ("0.0.0.0", "全部", "*"):
+                bind_ip = ""
+            shown_ip = bind_ip if bind_ip else "0.0.0.0"
+            try:
+                self.server_sock.bind((bind_ip, self.port))
+            except OSError as e:
+                if not bind_ip:
+                    raise
+                self.queue_out.put((
+                    "car_listen",
+                    "status",
+                    f"绑定 {bind_ip}:{self.port} 失败，自动改为 0.0.0.0:{self.port}：{e}",
+                ))
+                self.server_sock.close()
+                self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.server_sock.bind(("", self.port))
+                shown_ip = "0.0.0.0"
+            self.server_sock.listen(1)
+            self.server_sock.settimeout(0.5)
+            self.queue_out.put(("car_listen", "status", f"TCP Server侦听中：{shown_ip}:{self.port}，等待WiFi模块连接"))
+            while not self.stop_event.is_set():
+                try:
+                    client_sock, addr = self.server_sock.accept()
+                except socket.timeout:
+                    continue
+                client_sock.settimeout(0.2)
+                if self.stop_event.is_set():
+                    client_sock.close()
+                    return
+                connected = True
+                self.queue_out.put(("car_listen", "connected", (client_sock, addr)))
+                return
+        except Exception as e:
+            self.queue_out.put(("car_listen", "retry", f"TCP Server侦听失败：{e}。可换端口8081/9000，或检查端口占用/防火墙。"))
+        finally:
+            if self.server_sock:
+                try:
+                    self.server_sock.close()
+                except Exception:
+                    pass
+            self.server_sock = None
+        if not connected:
+            self.queue_out.put(("car_listen", "stopped", "侦听已停止"))
 
 
 class MainWindow(QMainWindow):
@@ -865,6 +1922,24 @@ class MainWindow(QMainWindow):
         self.auto_gps_send = QCheckBox("自动发送坐标到GNSS")
         self.map_view = QWebEngineView()
         self.compass_widget = CompassWidget()
+        self.car_scope = SmartCarScopeWidget()
+        self.car_channel_edits = []
+        self.car_param_edits = {}
+        self.car_image_label = QLabel()
+        self.car_net_socket = None
+        self.car_net_receiver = None
+        self.car_tcp_listener = None
+        self.car_udp_target = None
+        self.car_connect_btn = None
+        self.car_recording = False
+        self.car_record_chunks = []
+        self.car_record_start_time = None
+        self.car_record_btn = None
+        self.last_car_image_pixmap = None
+        self.last_car_image_qimage = None
+        self.car_image_inspect_dialog = None
+        self.car_image_frame_count = 0
+        self.car_image_last_time = time.time()
         self.page_stack = QStackedWidget()
 
         self._build_ui()
@@ -873,7 +1948,7 @@ class MainWindow(QMainWindow):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll_queue)
-        self.timer.start(80)
+        self.timer.start(20)
         self.auto_send_timer = QTimer(self)
         self.auto_send_timer.setInterval(100)
         self.auto_send_timer.timeout.connect(self.auto_send_tick)
@@ -917,6 +1992,46 @@ class MainWindow(QMainWindow):
                     border: 1px solid transparent;
                     border-radius: 4px;
                     padding: 3px;
+                }}
+                QComboBox {{
+                    color: #102a43;
+                    background-color: rgba(255, 255, 255, 110);
+                    border: 1px solid rgba(255, 255, 255, 120);
+                    border-radius: 8px;
+                    padding: 4px 28px 4px 8px;
+                    min-height: 22px;
+                }}
+                QComboBox:hover {{
+                    background-color: rgba(255, 255, 255, 150);
+                    border: 1px solid rgba(125, 211, 252, 180);
+                }}
+                QComboBox::drop-down {{
+                    subcontrol-origin: padding;
+                    subcontrol-position: top right;
+                    width: 24px;
+                    border-left: 1px solid rgba(255, 255, 255, 90);
+                    border-top-right-radius: 8px;
+                    border-bottom-right-radius: 8px;
+                    background: rgba(14, 165, 233, 80);
+                }}
+                QComboBox::down-arrow {{
+                    image: none;
+                    width: 0;
+                    height: 0;
+                    border-left: 5px solid transparent;
+                    border-right: 5px solid transparent;
+                    border-top: 6px solid #15324a;
+                    margin-right: 7px;
+                }}
+                QComboBox QAbstractItemView {{
+                    color: #eaffff;
+                    background-color: rgba(8, 31, 52, 238);
+                    border: 1px solid rgba(125, 211, 252, 180);
+                    border-radius: 8px;
+                    padding: 4px;
+                    selection-background-color: rgba(14, 165, 233, 210);
+                    selection-color: white;
+                    outline: none;
                 }}
                 QPushButton {{
                     background-color: rgba(255, 255, 255, 72);
@@ -991,26 +2106,32 @@ class MainWindow(QMainWindow):
             title_icon.setPixmap(QPixmap(str(AVATAR_PATH)))
         title_text = QLabel(APP_TITLE)
         title_text.setObjectName("titleBarText")
-        title_layout.addWidget(title_icon)
-        title_layout.addSpacing(6)
-        title_layout.addWidget(title_text)
-        title_layout.addStretch(1)
         min_btn = QPushButton("－")
         max_btn = QPushButton("□")
         close_btn = QPushButton("×")
-        switch_btn = QPushButton("调参")
+        home_btn = QPushButton("航模")
+        car_btn = QPushButton("智能车")
         for btn in (min_btn, max_btn, close_btn):
             btn.setObjectName("titleButton")
             btn.setFixedSize(42, 30)
-        switch_btn.setObjectName("pageSwitch")
-        switch_btn.setFixedSize(64, 30)
+        home_btn.setObjectName("pageSwitch")
+        car_btn.setObjectName("pageSwitch")
+        home_btn.setFixedSize(64, 30)
+        car_btn.setFixedSize(74, 30)
         close_btn.setObjectName("closeButton")
         min_btn.clicked.connect(self.showMinimized)
         max_btn.clicked.connect(self.toggle_maximize)
         close_btn.clicked.connect(self.close)
-        switch_btn.clicked.connect(self.open_tuning_page)
+        home_btn.clicked.connect(self.open_tuning_page)
+        car_btn.clicked.connect(self.open_smartcar_page)
+        title_layout.addWidget(title_icon)
+        title_layout.addSpacing(6)
+        title_layout.addWidget(title_text)
+        title_layout.addSpacing(28)
+        title_layout.addWidget(home_btn)
+        title_layout.addWidget(car_btn)
+        title_layout.addStretch(1)
         title_layout.addWidget(min_btn)
-        title_layout.addWidget(switch_btn)
         title_layout.addWidget(max_btn)
         title_layout.addWidget(close_btn)
         title_bar.mousePressEvent = self.title_mouse_press
@@ -1032,8 +2153,20 @@ class MainWindow(QMainWindow):
         self.lon_edit.setStyleSheet("color: #9333ea; font-weight: 700; background: transparent;")
         self.rmc_edit.setStyleSheet("color: #db2777; font-weight: 700; background: transparent;")
         self.raw_edit.setStyleSheet("color: #334155; background: transparent;")
-        self.log.setStyleSheet("color: #1e3a5f; background: transparent;")
-        self.send_log.setStyleSheet("color: #6d28d9; background: transparent;")
+        self.log.setStyleSheet(
+            "color: #eaffff; "
+            "background-color: rgba(8, 31, 52, 125); "
+            "border: 1px solid rgba(160, 230, 255, 90); "
+            "border-radius: 6px; "
+            "selection-background-color: rgba(34, 211, 238, 160);"
+        )
+        self.send_log.setStyleSheet(
+            "color: #fff36d; "
+            "background-color: rgba(34, 18, 64, 135); "
+            "border: 1px solid rgba(255, 240, 140, 100); "
+            "border-radius: 6px; "
+            "selection-background-color: rgba(217, 70, 239, 150);"
+        )
 
         top = QHBoxLayout()
         avatar = QLabel()
@@ -1044,11 +2177,17 @@ class MainWindow(QMainWindow):
         top.addWidget(avatar)
 
         header = QVBoxLayout()
-        title = QLabel(APP_TITLE)
-        title.setStyleSheet("font-size: 22px; font-weight: 700;")
         sub = QLabel("BDGGA / BDRMC 解析，经纬度自动标点到高德地图")
         sub.setStyleSheet("color: #666;")
-        header.addWidget(title)
+        logo = QLabel("春之雪上位机")
+        logo.setStyleSheet(
+            "font-size: 28px; font-weight: 900; letter-spacing: 4px; "
+            "color: #ffffff; padding: 4px 12px; border-radius: 10px; "
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "stop:0 rgba(37, 99, 235, 170), stop:0.5 rgba(14, 165, 233, 115), "
+            "stop:1 rgba(217, 70, 239, 125));"
+        )
+        header.addWidget(logo)
         header.addWidget(sub)
 
         controls = QHBoxLayout()
@@ -1083,6 +2222,9 @@ class MainWindow(QMainWindow):
         clear_btn = QPushButton("清屏")
         clear_btn.clicked.connect(self.clear_screen)
         controls.addWidget(clear_btn)
+        model_tune_btn = QPushButton("航模调参")
+        model_tune_btn.clicked.connect(self.open_tuning_page)
+        controls.addWidget(model_tune_btn)
         controls.addWidget(self.auto_gps_send)
         controls.addStretch(1)
         header.addLayout(controls)
@@ -1156,6 +2298,8 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(splitter, 1)
         self.page_stack.addWidget(content)
         self.page_stack.addWidget(self.build_tuning_page())
+        self.page_stack.addWidget(self.build_smartcar_page())
+        self.page_stack.setCurrentIndex(1)
         main.addWidget(self.page_stack, 1)
 
         self.setCentralWidget(root)
@@ -1167,13 +2311,10 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         title_row = QHBoxLayout()
-        back_btn = QPushButton("返回")
-        back_btn.clicked.connect(self.open_main_page)
         title_label = QLabel("调参界面")
         title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
         title_row.addWidget(title_label)
         title_row.addStretch(1)
-        title_row.addWidget(back_btn)
         layout.addLayout(title_row)
 
         pid_group = QGroupBox("PID 参数")
@@ -1244,31 +2385,667 @@ class MainWindow(QMainWindow):
         self.target_heading_edit.textChanged.connect(self.update_tuning_status)
         self.target_lat_edit.textChanged.connect(self.update_tuning_status)
         self.target_lon_edit.textChanged.connect(self.update_tuning_status)
-        layout.addWidget(pid_group)
+        attitude_group = QGroupBox("3D姿态变化")
+        attitude_layout = QVBoxLayout(attitude_group)
+        self.attitude_widget = AttitudeWidget()
+        attitude_layout.addWidget(self.attitude_widget, 1)
+        compass_group = QGroupBox("360°罗盘")
+        compass_layout = QVBoxLayout(compass_group)
+        self.tuning_compass_widget = CircularCompassWidget()
+        compass_layout.addWidget(self.tuning_compass_widget, 1)
+
+        top_tune_splitter = QSplitter(Qt.Horizontal)
+        top_tune_splitter.addWidget(pid_group)
+        top_tune_splitter.addWidget(compass_group)
+        top_tune_splitter.addWidget(attitude_group)
+        top_tune_splitter.setSizes([560, 190, 520])
+        layout.addWidget(top_tune_splitter, 1)
 
         nav_group = QGroupBox("导航指令")
         nav_layout = QVBoxLayout(nav_group)
         row1 = QHBoxLayout()
-        self.nav_sway_edit = QLineEdit("5")
-        self.nav_throttle_edit = QLineEdit("2.5")
-        self.nav_preview_edit = QLineEdit("$NAV,5,2.5*CS")
+        self.steer_pwm_edit = QLineEdit("1500")
+        self.throttle_pwm_edit = QLineEdit("1500")
+        self.pwm_enable_edit = QLineEdit("1")
+        self.pwm_status_edit = QLineEdit("-")
+        self.pwm_status_edit.setReadOnly(True)
+        self.pwm_status_edit.setStyleSheet("color: #0f766e; font-weight: 700; background: transparent;")
+        self.nav_preview_edit = QLineEdit("$PWM,SET,1500,1500,1*00")
         self.nav_preview_edit.setReadOnly(True)
-        row1.addWidget(QLabel("舵角"))
-        row1.addWidget(self.nav_sway_edit)
-        row1.addWidget(QLabel("油门"))
-        row1.addWidget(self.nav_throttle_edit)
+        row1.addWidget(QLabel("转向PWM"))
+        row1.addWidget(self.steer_pwm_edit)
+        row1.addWidget(QLabel("油门PWM"))
+        row1.addWidget(self.throttle_pwm_edit)
+        row1.addWidget(QLabel("启用标志"))
+        row1.addWidget(self.pwm_enable_edit)
+        row1.addWidget(QLabel("接收状态"))
+        row1.addWidget(self.pwm_status_edit)
         preview_btn = QPushButton("生成指令")
         preview_btn.clicked.connect(self.update_nav_preview)
         row1.addWidget(preview_btn)
+        send_pwm_btn = QPushButton("发送PWM")
+        send_pwm_btn.clicked.connect(self.send_pwm_command)
+        row1.addWidget(send_pwm_btn)
+        self.steer_pwm_edit.textChanged.connect(self.update_nav_preview)
+        self.throttle_pwm_edit.textChanged.connect(self.update_nav_preview)
+        self.pwm_enable_edit.textChanged.connect(self.update_nav_preview)
         nav_layout.addLayout(row1)
         nav_layout.addWidget(self.nav_preview_edit)
         layout.addWidget(nav_group)
+        layout.addStretch(1)
 
         self.update_nav_preview()
         self.update_tuning_status()
         return page
 
+    def build_smartcar_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 0, 10, 10)
+        layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        back_btn = QPushButton("返回地图")
+        back_btn.clicked.connect(self.open_tuning_page)
+        title_label = QLabel("智能车调参页面")
+        title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
+        title_row.addWidget(title_label)
+        title_row.addStretch(1)
+        title_row.addWidget(back_btn)
+        layout.addLayout(title_row)
+
+        raw_group = QGroupBox("最近一行原始数据")
+        raw_layout = QVBoxLayout(raw_group)
+        self.car_raw_edit = QLineEdit("-")
+        self.car_raw_edit.setReadOnly(True)
+        self.car_raw_edit.setStyleSheet("color: #334155; background: transparent;")
+        raw_layout.addWidget(self.car_raw_edit)
+        layout.addWidget(raw_group)
+
+        body = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        scope_group = QGroupBox("实时通道曲线")
+        scope_layout = QVBoxLayout(scope_group)
+        self.car_scope.setStyleSheet(
+            "background-color: rgba(4, 22, 42, 145); "
+            "border: 1px solid rgba(125, 240, 255, 90); "
+            "border-radius: 8px;"
+        )
+        scope_layout.addWidget(self.car_scope, 1)
+        self.car_channel_edits = []
+        self.car_channel_checks = []
+        channel_row = QHBoxLayout()
+        for index in range(6):
+            edit = QLineEdit("-")
+            edit.setReadOnly(True)
+            color = SmartCarScopeWidget.COLORS[index % len(SmartCarScopeWidget.COLORS)]
+            edit.setStyleSheet(
+                f"color: {color}; font-weight: 900; "
+                "background: rgba(0,0,0,90); border: 1px solid rgba(255,255,255,50);"
+            )
+            self.car_channel_edits.append(edit)
+            check = QCheckBox(f"CH{index + 1}")
+            check.setChecked(True)
+            check.setStyleSheet(f"color: {color}; font-weight: 900;")
+            check.toggled.connect(lambda checked, i=index: self.car_scope.set_channel_visible(i, checked))
+            self.car_channel_checks.append(check)
+            box = QVBoxLayout()
+            box.addWidget(check)
+            box.addWidget(edit)
+            channel_row.addLayout(box)
+        scope_layout.addLayout(channel_row)
+        clear_scope_btn = QPushButton("清空曲线")
+        clear_scope_btn.clicked.connect(self.clear_smartcar_scope)
+        scope_layout.addWidget(clear_scope_btn)
+        left_layout.addWidget(scope_group, 2)
+
+        log_group = QGroupBox("智能车日志")
+        log_layout = QVBoxLayout(log_group)
+        self.car_log = QPlainTextEdit()
+        self.car_log.setReadOnly(True)
+        self.car_log.setMaximumBlockCount(800)
+        self.car_log.setStyleSheet(
+            "color: #d9f99d; background-color: rgba(8, 31, 52, 125); "
+            "border: 1px solid rgba(190, 255, 150, 90); border-radius: 6px;"
+        )
+        log_layout.addWidget(self.car_log)
+        left_layout.addWidget(log_group, 1)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        conn_group = QGroupBox("智能车连接模式")
+        conn_group.setStyleSheet(
+            "QGroupBox { background-color: rgba(7, 35, 64, 92); "
+            "border: 1px solid rgba(125, 211, 252, 95); border-radius: 10px; "
+            "margin-top: 10px; padding-top: 10px; } "
+            "QGroupBox::title { color: #e0f2fe; font-weight: 700; left: 10px; padding: 0 4px; } "
+            "QLabel { color: #e0f2fe; }"
+        )
+        conn_layout = QGridLayout(conn_group)
+        self.car_conn_mode_combo = QComboBox()
+        self.car_conn_mode_combo.addItems(["串口", "TCP", "UDP"])
+        self.car_ip_edit = QComboBox()
+        self.car_ip_edit.setEditable(True)
+        self.car_port_edit = QLineEdit("8080")
+        self.car_conn_status_edit = QLineEdit("串口模式：等待选择COM口")
+        self.car_conn_status_edit.setReadOnly(True)
+        self.car_conn_status_edit.setStyleSheet("color: #fff36d; font-weight: 700; background: rgba(0,0,0,70);")
+        self.car_connect_btn = QPushButton("侦听")
+        car_disconnect_btn = QPushButton("断开CAR")
+        refresh_ip_btn = QPushButton("刷新IP")
+        self.car_connect_btn.clicked.connect(self.connect_smartcar_link)
+        car_disconnect_btn.clicked.connect(self.disconnect_smartcar_link)
+        refresh_ip_btn.clicked.connect(self.refresh_local_wifi_ips)
+        self.car_conn_mode_combo.currentTextChanged.connect(self.update_smartcar_conn_hint)
+        conn_layout.addWidget(QLabel("模式"), 0, 0)
+        conn_layout.addWidget(self.car_conn_mode_combo, 0, 1)
+        conn_layout.addWidget(QLabel("IP"), 1, 0)
+        conn_layout.addWidget(self.car_ip_edit, 1, 1)
+        conn_layout.addWidget(QLabel("端口"), 2, 0)
+        conn_layout.addWidget(self.car_port_edit, 2, 1)
+        conn_layout.addWidget(self.car_connect_btn, 3, 0)
+        conn_layout.addWidget(car_disconnect_btn, 3, 1)
+        conn_layout.addWidget(refresh_ip_btn, 5, 0, 1, 2)
+        conn_layout.addWidget(QLabel("状态"), 4, 0)
+        conn_layout.addWidget(self.car_conn_status_edit, 4, 1)
+        right_layout.addWidget(conn_group)
+
+        pid_group = QGroupBox("智能车 PID 参数")
+        pid_layout = QGridLayout(pid_group)
+        self.car_param_edits = {}
+        self.car_param_name_edits = {}
+        self.car_param_range_edits = {}
+        self.car_param_sliders = {}
+        params = [
+            ("speed_kp", "速度PID", "Kp", "1.00"),
+            ("speed_ki", "速度PID", "Ki", "0.00"),
+            ("speed_kd", "速度PID", "Kd", "0.00"),
+            ("turn_kp", "转向PID", "Kp", "1.00"),
+            ("turn_ki", "转向PID", "Ki", "0.00"),
+            ("turn_kd", "转向PID", "Kd", "0.00"),
+            ("gyro_kp", "陀螺仪PID", "Kp", "1.00"),
+            ("gyro_ki", "陀螺仪PID", "Ki", "0.00"),
+            ("gyro_kd", "陀螺仪PID", "Kd", "0.00"),
+        ]
+        current_group = None
+        row = 0
+        for key, group_name, label, default in params:
+            if group_name != current_group:
+                group_label = QLabel(group_name)
+                group_label.setStyleSheet(
+                    "color: #e0f2fe; font-size: 14px; font-weight: 900; "
+                    "padding-top: 6px;"
+                )
+                pid_layout.addWidget(group_label, row, 0, 1, 3)
+                row += 1
+                current_group = group_name
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 1000)
+            slider.setValue(int(float(default) * 100))
+            edit = QLineEdit(default)
+            edit.setFixedWidth(70)
+            edit.setStyleSheet("color: #fff36d; font-weight: 800; background: rgba(0,0,0,70);")
+            range_edit = QLineEdit("10.00")
+            range_edit.setFixedWidth(64)
+            range_edit.setToolTip("滑条最大值/数量级，例如 1、10、100")
+            range_edit.setStyleSheet("color: #a7f3d0; font-weight: 800; background: rgba(0,0,0,55);")
+            slider.valueChanged.connect(lambda _value, k=key: self.update_smartcar_param_from_slider(k))
+            range_edit.textChanged.connect(lambda _text, k=key: self.update_smartcar_param_from_slider(k))
+            edit.textChanged.connect(lambda _text: self.update_smartcar_preview())
+            slider.valueChanged.connect(lambda _value: self.update_smartcar_preview())
+            self.car_param_edits[key] = edit
+            self.car_param_range_edits[key] = range_edit
+            self.car_param_sliders[key] = slider
+            name_edit = QLineEdit(label)
+            name_edit.setFixedWidth(58)
+            name_edit.setStyleSheet("color: #e0f2fe; font-weight: 800; background: rgba(0,0,0,45);")
+            self.car_param_name_edits[key] = name_edit
+            pid_layout.addWidget(name_edit, row, 0)
+            pid_layout.addWidget(slider, row, 1)
+            pid_layout.addWidget(edit, row, 2)
+            pid_layout.addWidget(range_edit, row, 3)
+            row += 1
+        send_pid_btn = QPushButton("发送PID参数")
+        send_pid_btn.clicked.connect(self.send_smartcar_pid)
+        pid_layout.addWidget(send_pid_btn, row, 0, 1, 4)
+        pid_scroll = QScrollArea()
+        pid_scroll.setWidgetResizable(True)
+        pid_scroll.setMinimumHeight(210)
+        pid_scroll.setMaximumHeight(300)
+        pid_scroll.setFrameShape(QScrollArea.NoFrame)
+        pid_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; } "
+            "QScrollBar:vertical { background: rgba(255,255,255,40); width: 10px; border-radius: 5px; } "
+            "QScrollBar::handle:vertical { background: rgba(14,165,233,170); border-radius: 5px; min-height: 24px; } "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; } "
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+        pid_scroll.setWidget(pid_group)
+        right_layout.addWidget(pid_scroll)
+
+        preview_group = QGroupBox("PID 指令预览")
+        preview_layout = QVBoxLayout(preview_group)
+        self.car_preview_edit = QLineEdit()
+        self.car_preview_edit.setReadOnly(True)
+        self.car_preview_edit.setStyleSheet("color: #fff36d; font-weight: 700; background: rgba(0,0,0,70);")
+        preview_layout.addWidget(self.car_preview_edit)
+        right_layout.addWidget(preview_group)
+
+        raw_group = QGroupBox("自定义显示")
+        raw_layout = QVBoxLayout(raw_group)
+        raw_row = QHBoxLayout()
+        self.car_raw_cmd_edit = QLineEdit("$CAR,MODE,DEBUG")
+        raw_send_btn = QPushButton("发送到CAR")
+        raw_send_btn.clicked.connect(self.send_smartcar_raw)
+        self.car_record_btn = QPushButton("开始记录数据")
+        self.car_record_btn.clicked.connect(self.toggle_smartcar_recording)
+        raw_row.addWidget(self.car_raw_cmd_edit, 1)
+        raw_row.addWidget(raw_send_btn)
+        raw_row.addWidget(self.car_record_btn)
+        raw_layout.addLayout(raw_row)
+        right_layout.addWidget(raw_group)
+
+        image_group = QGroupBox("图像显示")
+        image_layout = QVBoxLayout(image_group)
+        self.car_image_label.setMinimumSize(320, 260)
+        self.car_image_label.setAlignment(Qt.AlignCenter)
+        self.car_image_label.setScaledContents(False)
+        self.car_image_label.setStyleSheet(
+            "color: #eaffff; background-color: rgba(4, 22, 42, 115); "
+            "border: 1px solid rgba(160, 230, 255, 90); border-radius: 8px;"
+        )
+        self.refresh_smartcar_image_placeholder()
+        image_layout.addWidget(self.car_image_label, 1)
+        image_info = QHBoxLayout()
+        image_info.setSpacing(6)
+        self.car_image_status_edit = QLineEdit("等待图像")
+        self.car_image_size_edit = QLineEdit("-")
+        self.car_image_fps_edit = QLineEdit("0 FPS")
+        for edit in (self.car_image_status_edit, self.car_image_size_edit, self.car_image_fps_edit):
+            edit.setReadOnly(True)
+            edit.setMinimumHeight(28)
+            edit.setStyleSheet(
+                "color: #e8f7ff; font-weight: 800; background: rgba(7, 35, 57, 210); "
+                "border: 1px solid rgba(81, 170, 205, 150); border-radius: 5px; padding: 2px 7px;"
+            )
+        status_label = QLabel("状态")
+        size_label = QLabel("分辨率")
+        fps_label = QLabel("帧率")
+        for label in (status_label, size_label, fps_label):
+            label.setStyleSheet("color: #b9e8f7; font-weight: 700;")
+        image_info.addWidget(status_label)
+        image_info.addWidget(self.car_image_status_edit)
+        image_info.addWidget(size_label)
+        image_info.addWidget(self.car_image_size_edit)
+        image_info.addWidget(fps_label)
+        image_info.addWidget(self.car_image_fps_edit)
+        save_image_btn = QPushButton("保存当前图像")
+        save_image_btn.clicked.connect(self.save_current_car_image)
+        zoom_image_btn = QPushButton("放大图像")
+        zoom_image_btn.clicked.connect(self.open_car_image_inspector)
+        image_info.addWidget(save_image_btn)
+        image_info.addWidget(zoom_image_btn)
+        image_layout.addLayout(image_info)
+        right_layout.addWidget(image_group, 1)
+
+        body.addWidget(left)
+        body.addWidget(right)
+        body.setSizes([760, 360])
+        layout.addWidget(body, 1)
+        self.refresh_local_wifi_ips()
+        self.update_smartcar_preview()
+        return page
+
+    def update_smartcar_preview(self):
+        if not hasattr(self, "car_preview_edit"):
+            return
+        try:
+            values = [float(self.car_param_edits[key].text().strip()) for key in (
+                "speed_kp", "speed_ki", "speed_kd",
+                "turn_kp", "turn_ki", "turn_kd",
+                "gyro_kp", "gyro_ki", "gyro_kd"
+            )]
+        except ValueError:
+            self.car_preview_edit.setText("$CARPID,ERR")
+            return
+        self.car_preview_edit.setText("$CARPID," + ",".join(f"{value:.3f}" for value in values))
+
+    def update_smartcar_param_from_slider(self, key):
+        if key not in self.car_param_sliders or key not in self.car_param_range_edits:
+            return
+        try:
+            scale = float(self.car_param_range_edits[key].text().strip())
+        except ValueError:
+            return
+        value = self.car_param_sliders[key].value() / 1000.0 * scale
+        if key in self.car_param_edits:
+            self.car_param_edits[key].setText(f"{value:.3f}")
+
+    def update_smartcar_conn_hint(self):
+        if not hasattr(self, "car_conn_status_edit"):
+            return
+        if self.car_tcp_listener:
+            self.car_conn_status_edit.setText("TCP侦听中：正在搜寻目标WiFi")
+            return
+        mode = self.car_conn_mode_combo.currentText()
+        if mode == "串口":
+            port = self.port_combo.currentText().strip() if hasattr(self, "port_combo") else ""
+            baud = self.baud_combo.currentText().strip() if hasattr(self, "baud_combo") else ""
+            if self.gnss_worker and port:
+                self.car_conn_status_edit.setText(f"串口模式：{port} @ {baud}")
+            elif port:
+                self.car_conn_status_edit.setText(f"串口模式：{port}")
+            else:
+                self.car_conn_status_edit.setText("串口模式：等待选择COM口")
+        elif mode == "TCP":
+            self.car_conn_status_edit.setText("TCP Server：选择本机IP和本机端口后点击侦听")
+        else:
+            self.car_conn_status_edit.setText("UDP：填写目标IP/端口后点击侦听")
+        self.update_smartcar_connect_button()
+
+    def get_smartcar_ip_text(self):
+        if not hasattr(self, "car_ip_edit"):
+            return ""
+        if isinstance(self.car_ip_edit, QComboBox):
+            text = self.car_ip_edit.currentText().strip()
+            return text.split()[0].strip() if text else ""
+        return self.car_ip_edit.text().strip()
+
+    def refresh_local_wifi_ips(self):
+        if not hasattr(self, "car_ip_edit") or not isinstance(self.car_ip_edit, QComboBox):
+            return
+        old_ip = self.get_smartcar_ip_text()
+        self.car_ip_edit.blockSignals(True)
+        self.car_ip_edit.clear()
+        local_ips = get_local_ipv4_addresses()
+        if local_ips:
+            for ip, name in local_ips:
+                label = f"{ip}  {name}" if name else ip
+                self.car_ip_edit.addItem(label)
+            if old_ip:
+                index = next((i for i in range(self.car_ip_edit.count())
+                              if self.car_ip_edit.itemText(i).startswith(old_ip)), -1)
+                if index >= 0:
+                    self.car_ip_edit.setCurrentIndex(index)
+        else:
+            self.car_ip_edit.addItem("0.0.0.0")
+        self.car_ip_edit.blockSignals(False)
+        selected = self.get_smartcar_ip_text()
+        if hasattr(self, "car_conn_status_edit"):
+            self.car_conn_status_edit.setText(f"已检测本机IP：{selected}")
+        self.update_smartcar_conn_hint()
+
+    def update_smartcar_connect_button(self, text=None):
+        if not hasattr(self, "car_connect_btn") or self.car_connect_btn is None:
+            return
+        if text:
+            self.car_connect_btn.setText(text)
+            return
+        mode = self.car_conn_mode_combo.currentText() if hasattr(self, "car_conn_mode_combo") else "串口"
+        if mode == "TCP":
+            if self.car_net_socket:
+                self.car_connect_btn.setText("已连接")
+            elif self.car_tcp_listener:
+                self.car_connect_btn.setText("侦听中")
+            else:
+                self.car_connect_btn.setText("侦听")
+        elif mode == "UDP":
+            self.car_connect_btn.setText("侦听")
+        else:
+            self.car_connect_btn.setText("侦听")
+
+    def disconnect_smartcar_link(self):
+        if self.car_tcp_listener:
+            try:
+                self.car_tcp_listener.stop()
+            except Exception:
+                pass
+        self.car_tcp_listener = None
+        if self.car_net_receiver:
+            try:
+                self.car_net_receiver.stop()
+            except Exception:
+                pass
+        self.car_net_receiver = None
+        if self.car_net_socket:
+            try:
+                self.car_net_socket.close()
+            except Exception:
+                pass
+        self.car_net_socket = None
+        self.car_udp_target = None
+        if hasattr(self, "car_conn_status_edit"):
+            self.update_smartcar_conn_hint()
+        self.update_smartcar_connect_button()
+
+    def connect_smartcar_link(self):
+        mode = self.car_conn_mode_combo.currentText()
+        if mode == "串口":
+            self.update_smartcar_conn_hint()
+            return
+        ip = self.get_smartcar_ip_text()
+        try:
+            port = int(self.car_port_edit.text().strip())
+            if not ip or not (1 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            self.car_conn_status_edit.setText("IP或端口错误")
+            return
+        self.disconnect_smartcar_link()
+        try:
+            if mode == "TCP":
+                self.car_tcp_listener = SmartCarTcpListener(ip, port, self.queue_out)
+                self.car_tcp_listener.start()
+                self.car_conn_status_edit.setText(f"TCP Server侦听中：{ip}:{port}，等待WiFi模块连接")
+                self.update_smartcar_connect_button("侦听中")
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(0.2)
+                self.car_net_socket = sock
+                self.car_udp_target = (ip, port)
+                try:
+                    sock.bind(("", port))
+                    self.car_net_receiver = SmartCarNetReceiver(mode, sock, self.queue_out)
+                    self.car_net_receiver.start()
+                    self.car_conn_status_edit.setText(f"UDP已侦听 {port}，目标 {ip}:{port}")
+                except Exception:
+                    self.car_conn_status_edit.setText(f"UDP目标 {ip}:{port}")
+        except Exception as e:
+            self.car_net_socket = None
+            self.car_udp_target = None
+            self.car_conn_status_edit.setText(f"{mode}连接失败：{e}")
+
+    def send_car_bytes(self, data, label):
+        mode = self.car_conn_mode_combo.currentText() if hasattr(self, "car_conn_mode_combo") else "串口"
+        if mode == "串口":
+            if not self.gnss_worker:
+                self.car_log.appendPlainText(f"[发送失败] CAR串口未连接：{label}")
+                return False
+            try:
+                self.gnss_worker.send(data)
+                self.car_log.appendPlainText(f"[发送->CAR串口] {label}")
+                self.send_log.appendPlainText(f"[智能车发送->CAR串口] {label}")
+                return True
+            except Exception as e:
+                self.car_log.appendPlainText(f"[发送失败] {e}")
+                return False
+
+        if not self.car_net_socket:
+            self.car_log.appendPlainText(f"[发送失败] {mode}未连接：{label}")
+            return False
+        try:
+            if mode == "TCP":
+                self.car_net_socket.sendall(data)
+            else:
+                self.car_net_socket.sendto(data, self.car_udp_target)
+            self.car_log.appendPlainText(f"[发送->CAR {mode}] {label}")
+            self.send_log.appendPlainText(f"[智能车发送->CAR {mode}] {label}")
+            return True
+        except Exception as e:
+            self.car_log.appendPlainText(f"[发送失败] {e}")
+            return False
+
+    def send_to_gnss_from_car_page(self, text):
+        data = (text + "\r\n").encode("ascii", errors="ignore")
+        return self.send_car_bytes(data, text)
+
+    def send_smartcar_pid(self):
+        self.update_smartcar_preview()
+        try:
+            values = [float(self.car_param_edits[key].text().strip()) for key in (
+                "speed_kp", "speed_ki", "speed_kd",
+                "turn_kp", "turn_ki", "turn_kd",
+                "gyro_kp", "gyro_ki", "gyro_kd"
+            )]
+        except ValueError:
+            self.car_log.appendPlainText("[PID发送失败] 参数不是数字")
+            return
+        text = "$CARPID," + ",".join(f"{value:.3f}" for value in values)
+        self.send_to_gnss_from_car_page(text)
+        sent_count = 0
+        for index, value in enumerate(values, start=1):
+            frame = make_seekfree_debug_param_frame(index, value)
+            if self.send_car_bytes(frame, f"逐飞PID CH{index}={value:.3f}"):
+                sent_count += 1
+        if hasattr(self, "car_log"):
+            self.car_log.appendPlainText(f"[逐飞兼容] 已发送 {sent_count}/{len(values)} 个调参通道")
+
+    def send_smartcar_raw(self):
+        text = self.car_raw_cmd_edit.text().strip()
+        if text:
+            self.send_to_gnss_from_car_page(text)
+
+    def clear_smartcar_scope(self):
+        self.car_scope.clear()
+        for edit in self.car_channel_edits:
+            edit.setText("-")
+        if hasattr(self, "car_log"):
+            self.car_log.appendPlainText("[曲线] 已清空")
+
+    def refresh_smartcar_image_placeholder(self):
+        if not hasattr(self, "car_image_label"):
+            return
+        image_path = SMARTCAR_WAIT_IMAGE_PATH if SMARTCAR_WAIT_IMAGE_PATH.exists() else BACKGROUND_PATH
+        if image_path.exists():
+            pix = QPixmap(str(image_path))
+            if not pix.isNull():
+                self.last_car_image_pixmap = pix
+                self.car_image_label.setPixmap(pix.scaled(
+                    380,
+                    260,
+                    Qt.KeepAspectRatioByExpanding,
+                    Qt.SmoothTransformation,
+                ))
+                return
+        self.car_image_label.setText("图像显示区\n等待摄像头/视觉数据")
+
+    def toggle_smartcar_recording(self):
+        if getattr(self, "car_recording", False):
+            self.stop_smartcar_recording()
+        else:
+            self.start_smartcar_recording()
+
+    def start_smartcar_recording(self):
+        self.car_recording = True
+        self.car_record_chunks = []
+        self.car_record_start_time = time.time()
+        if hasattr(self, "car_record_btn") and self.car_record_btn:
+            self.car_record_btn.setText("停止记录数据")
+        if hasattr(self, "car_log"):
+            self.car_log.appendPlainText("[数据记录] 已开始记录原始数据流")
+
+    def record_smartcar_raw_bytes(self, channel, data):
+        if not getattr(self, "car_recording", False):
+            return
+        if not data:
+            return
+        elapsed = time.time() - (self.car_record_start_time or time.time())
+        self.car_record_chunks.append((elapsed, channel, bytes(data)))
+
+    def stop_smartcar_recording(self):
+        self.car_recording = False
+        if hasattr(self, "car_record_btn") and self.car_record_btn:
+            self.car_record_btn.setText("开始记录数据")
+
+        save_dir = RUN_DIR / "recorded_data"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        default_path = save_dir / f"smartcar_raw_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+        chunks = list(getattr(self, "car_record_chunks", []))
+        self.car_record_chunks = []
+
+        total_bytes = sum(len(data) for _elapsed, _channel, data in chunks)
+        try:
+            with open(default_path, "w", encoding="utf-8") as f:
+                f.write("春之雪上位机 智能车原始数据记录\r\n")
+                f.write(f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\r\n")
+                f.write(f"数据块数量: {len(chunks)}\r\n")
+                f.write(f"总字节数: {total_bytes}\r\n")
+                f.write("说明: HEX 是原始字节十六进制；ASCII 只显示可见字符，不可见字节用点号代替。\r\n")
+                f.write("=" * 80 + "\r\n")
+                for index, (elapsed, channel, data) in enumerate(chunks, start=1):
+                    ascii_text = "".join(chr(b) if 32 <= b <= 126 else "." for b in data)
+                    hex_text = data.hex(" ").upper()
+                    f.write(f"\r\n[{index:05d}] t={elapsed:.3f}s channel={channel} len={len(data)}\r\n")
+                    f.write(f"HEX: {hex_text}\r\n")
+                    f.write(f"ASCII: {ascii_text}\r\n")
+        except Exception as e:
+            if hasattr(self, "car_log"):
+                self.car_log.appendPlainText(f"[数据记录失败] {e}")
+            return
+
+        if hasattr(self, "car_log"):
+            self.car_log.appendPlainText(f"[数据记录] 已保存 {total_bytes} 字节：{default_path}")
+        if hasattr(self, "car_conn_status_edit"):
+            self.car_conn_status_edit.setText(f"数据已保存：{default_path.name}")
+
+    def save_current_car_image(self):
+        if not hasattr(self, "car_image_label"):
+            return
+        pixmap = self.last_car_image_pixmap
+        if pixmap is None or pixmap.isNull():
+            pixmap = self.car_image_label.pixmap()
+        if pixmap is None or pixmap.isNull():
+            pixmap = self.car_image_label.grab()
+        if pixmap is None or pixmap.isNull():
+            if hasattr(self, "car_log"):
+                self.car_log.appendPlainText("[图像保存失败] 当前没有可保存的图像")
+            return
+
+        save_dir = RUN_DIR / "saved_images"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        default_path = save_dir / f"smartcar_image_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存当前图像",
+            str(default_path),
+            "PNG图像 (*.png);;JPG图像 (*.jpg);;BMP图像 (*.bmp)",
+        )
+        if not file_path:
+            return
+        ok = pixmap.save(file_path)
+        if hasattr(self, "car_log"):
+            if ok:
+                self.car_log.appendPlainText(f"[图像已保存] {file_path}")
+            else:
+                self.car_log.appendPlainText(f"[图像保存失败] {file_path}")
+
+    def open_car_image_inspector(self):
+        if self.car_image_inspect_dialog is None:
+            self.car_image_inspect_dialog = ImageInspectDialog(self)
+        if self.last_car_image_qimage is not None and not self.last_car_image_qimage.isNull():
+            self.car_image_inspect_dialog.set_image(self.last_car_image_qimage)
+        self.car_image_inspect_dialog.show()
+        self.car_image_inspect_dialog.raise_()
+        self.car_image_inspect_dialog.activateWindow()
+
     def update_tuning_status(self):
+        if not hasattr(self, "target_heading_edit"):
+            return
         try:
             target_heading = float(self.target_heading_edit.text().strip())
         except ValueError:
@@ -1276,6 +3053,15 @@ class MainWindow(QMainWindow):
         current_heading = self.current_course if self.current_course is not None else 0.0
         angle_error = ((target_heading - current_heading + 540.0) % 360.0) - 180.0
         pid_output = (self.kp_slider.value() / 100.0) * angle_error
+        if hasattr(self, "attitude_widget"):
+            self.attitude_widget.set_values(
+                self.current_course,
+                target_heading,
+                angle_error,
+                pid_output,
+            )
+        if hasattr(self, "tuning_compass_widget"):
+            self.tuning_compass_widget.set_heading(self.current_course)
         self.angle_error_edit.setText(f"{angle_error:.2f}°")
         self.pid_output_edit.setText(f"{pid_output:.2f}")
         if self.last_lat is None or self.last_lon is None:
@@ -1309,22 +3095,40 @@ class MainWindow(QMainWindow):
 
     def update_nav_preview(self):
         try:
-            rudder = float(self.nav_sway_edit.text().strip())
-            throttle = float(self.nav_throttle_edit.text().strip())
+            steer_pwm = int(float(self.steer_pwm_edit.text().strip()))
+            throttle_pwm = int(float(self.throttle_pwm_edit.text().strip()))
+            enable = int(float(self.pwm_enable_edit.text().strip()))
         except ValueError:
-            self.nav_preview_edit.setText("$NAV,0,0*00")
+            self.nav_preview_edit.setText("$PWM,SET,0,0,0*00")
             return
-        body = f"NAV,{rudder:g},{throttle:g}"
+        body = f"PWM,SET,{steer_pwm},{throttle_pwm},{enable}"
         checksum = 0
         for ch in body:
             checksum ^= ord(ch)
         self.nav_preview_edit.setText(f"${body}*{checksum:02X}")
 
+    def send_pwm_command(self):
+        self.update_nav_preview()
+        command = self.nav_preview_edit.text().strip()
+        # PWM 指令和 32 端回传的 $PWMSTAT/$TX 都走 GNSS 无线串口。
+        # 船控串口保留给普通手动发送，不参与当前 PWM 控制链路。
+        if not self.gnss_worker:
+            self.send_log.appendPlainText(f"[PWM发送失败->GNSS] GNSS串口未连接：{command}")
+            return
+        try:
+            self.gnss_worker.send((command + "\r\n").encode("ascii"))
+            self.send_log.appendPlainText(f"[PWM发送->GNSS] {command}")
+        except Exception as e:
+            self.send_log.appendPlainText(f"[PWM发送失败->GNSS] {e}")
+
     def open_tuning_page(self):
         self.page_stack.setCurrentIndex(1)
 
+    def open_smartcar_page(self):
+        self.page_stack.setCurrentIndex(2)
+
     def open_main_page(self):
-        self.page_stack.setCurrentIndex(0)
+        self.page_stack.setCurrentIndex(1)
 
     def toggle_maximize(self):
         if self.isMaximized():
@@ -1365,6 +3169,7 @@ class MainWindow(QMainWindow):
         ports = [p.device for p in list_ports.comports()]
         self.port_combo.addItems(ports)
         self.boat_port_combo.addItems(ports)
+        self.update_smartcar_conn_hint()
 
     def connect_serial(self):
         if serial is None:
@@ -1379,11 +3184,13 @@ class MainWindow(QMainWindow):
         self.gnss_worker = SerialWorker("GNSS", port, baud, self.queue_out)
         self.gnss_worker.start()
         self.status_label.setText(f"正在连接 {port} @ {baud}")
+        self.update_smartcar_conn_hint()
 
     def disconnect_serial(self):
         if self.gnss_worker:
             self.gnss_worker.stop()
             self.gnss_worker = None
+        self.update_smartcar_conn_hint()
 
     def connect_boat_serial(self):
         if serial is None:
@@ -1451,7 +3258,10 @@ class MainWindow(QMainWindow):
         self.append_log(f"[手动标点] LAT {lat:.6f}, LON {lon:.6f}")
 
     def set_manual_mark_mode(self, enabled):
-        self.map_view.page().runJavaScript(f"setManualMarkMode({str(bool(enabled)).lower()});")
+        enabled_js = str(bool(enabled)).lower()
+        self.map_view.page().runJavaScript(
+            f"if (typeof setManualMarkMode === 'function') {{ setManualMarkMode({enabled_js}); }}"
+        )
 
     def open_map_config(self):
         dialog = AmapConfigDialog(self, self.config)
@@ -1489,19 +3299,166 @@ class MainWindow(QMainWindow):
                     if channel == "GNSS":
                         self.status_label.setText(payload)
                     self.append_log(f"[{channel}状态] {payload}")
+                    if channel == "CAR":
+                        if hasattr(self, "car_conn_status_edit"):
+                            self.car_conn_status_edit.setText(payload)
+                        self.update_smartcar_connect_button()
                 elif kind == "error":
                     if channel == "GNSS":
                         self.status_label.setText(payload)
                     self.append_log(f"[{channel}错误] {payload}")
+                    if channel == "CAR" and hasattr(self, "car_conn_status_edit"):
+                        self.car_conn_status_edit.setText(payload)
                 elif kind == "line":
                     self.append_log(f"[{channel}] {payload}")
+                    if hasattr(self, "car_raw_edit"):
+                        self.car_raw_edit.setText(payload)
+                    self.handle_smartcar_line(channel, payload)
                     if channel == "GNSS":
                         self.raw_edit.setText(payload)
                         self.handle_parsed(parse_nmea(payload))
-                    elif channel == "船控" and payload.strip().upper().startswith("$BDTA"):
+                    elif channel == "船控" and payload.strip().startswith("$"):
                         self.handle_parsed(parse_nmea(payload))
+                elif kind == "smartcar_values":
+                    values = payload
+                    if hasattr(self, "car_raw_edit"):
+                        self.car_raw_edit.setText(
+                            "逐飞示波器: " + ", ".join(f"{value:.3f}" for value in values[:6])
+                        )
+                    self.handle_smartcar_values(channel, values, source="逐飞示波器")
+                elif kind == "smartcar_image":
+                    self.handle_smartcar_image(channel, payload)
+                elif kind == "car_listen":
+                    self.handle_smartcar_listen_event(channel, payload)
+                elif kind == "raw_bytes":
+                    self.record_smartcar_raw_bytes(channel, payload)
         except queue.Empty:
             pass
+
+    def handle_smartcar_listen_event(self, event, payload):
+        if event == "status":
+            if hasattr(self, "car_conn_status_edit"):
+                self.car_conn_status_edit.setText(payload)
+            self.update_smartcar_connect_button("侦听中")
+        elif event == "retry":
+            if hasattr(self, "car_conn_status_edit"):
+                self.car_conn_status_edit.setText(payload)
+            self.car_tcp_listener = None
+            self.update_smartcar_connect_button("侦听")
+        elif event == "connected":
+            if isinstance(payload, tuple):
+                sock, addr = payload
+            else:
+                sock, addr = payload, None
+            if self.car_net_socket:
+                try:
+                    self.car_net_socket.close()
+                except Exception:
+                    pass
+            self.car_net_socket = sock
+            self.car_tcp_listener = None
+            self.car_net_receiver = SmartCarNetReceiver("TCP", sock, self.queue_out)
+            self.car_net_receiver.start()
+            ip = self.get_smartcar_ip_text() if hasattr(self, "car_ip_edit") else ""
+            port = self.car_port_edit.text().strip() if hasattr(self, "car_port_edit") else ""
+            peer_text = f"{addr[0]}:{addr[1]}" if addr else f"{ip}:{port}"
+            if hasattr(self, "car_conn_status_edit"):
+                self.car_conn_status_edit.setText(f"已连接 {peer_text}")
+            self.update_smartcar_connect_button("已连接")
+            if hasattr(self, "car_log"):
+                self.car_log.appendPlainText(f"[TCP Server] WiFi模块已连接 {peer_text}")
+        elif event == "stopped":
+            if self.car_net_socket:
+                self.update_smartcar_connect_button("已连接")
+                return
+            if self.car_tcp_listener:
+                self.car_tcp_listener = None
+            if hasattr(self, "car_conn_status_edit"):
+                self.car_conn_status_edit.setText(payload)
+            self.update_smartcar_connect_button()
+
+    def handle_smartcar_line(self, channel, payload):
+        values = parse_smartcar_values(payload)
+        if not values:
+            return
+        self.handle_smartcar_values(channel, values, source="文本")
+
+    def handle_smartcar_values(self, channel, values, source=""):
+        self.car_scope.add_sample(values)
+        for index, value in enumerate(values[:len(self.car_channel_edits)]):
+            self.car_channel_edits[index].setText(f"{value:.3f}")
+        if hasattr(self, "car_log"):
+            prefix = f"[{channel}/{source}]" if source else f"[{channel}]"
+            self.car_log.appendPlainText(
+                prefix + " " + ", ".join(f"CH{i + 1}={value:.3f}" for i, value in enumerate(values[:6]))
+            )
+
+    def handle_smartcar_image(self, channel, image_info):
+        if not hasattr(self, "car_image_label"):
+            return
+        width = int(image_info.get("width", 0))
+        height = int(image_info.get("height", 0))
+        camera_type = int(image_info.get("camera_type", 0))
+        data = bytes(image_info.get("data", b""))
+        if width <= 0 or height <= 0 or not data:
+            return
+
+        image = None
+        if camera_type == 0x03 and len(data) >= width * height * 2:
+            image = QImage(width, height, QImage.Format_RGB888)
+            idx = 0
+            for y in range(height):
+                for x in range(width):
+                    value = data[idx] | (data[idx + 1] << 8)
+                    idx += 2
+                    r = ((value >> 11) & 0x1F) << 3
+                    g = ((value >> 5) & 0x3F) << 2
+                    b = (value & 0x1F) << 3
+                    image.setPixel(x, y, QColor(r, g, b).rgb())
+        elif camera_type == 0x01 and len(data) >= (width * height) // 8:
+            image = QImage(width, height, QImage.Format_Grayscale8)
+            bytes_per_row = width // 8
+            for y in range(height):
+                for x_byte in range(bytes_per_row):
+                    value = data[y * bytes_per_row + x_byte]
+                    for bit in range(8):
+                        x = x_byte * 8 + bit
+                        color = 255 if (value & (0x80 >> bit)) else 0
+                        image.setPixel(x, y, QColor(color, color, color).rgb())
+        else:
+            if len(data) < width * height:
+                return
+            image = QImage(data, width, height, width, QImage.Format_Grayscale8).copy()
+
+        if image is None or image.isNull():
+            return
+        pixmap = QPixmap.fromImage(image)
+        self.last_car_image_qimage = image.copy()
+        self.last_car_image_pixmap = pixmap
+        self.car_image_label.setPixmap(pixmap.scaled(
+            self.car_image_label.width(),
+            self.car_image_label.height(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        ))
+        if self.car_image_inspect_dialog is not None and self.car_image_inspect_dialog.isVisible():
+            self.car_image_inspect_dialog.set_image(self.last_car_image_qimage)
+        self.car_image_frame_count += 1
+        now = time.time()
+        dt = now - self.car_image_last_time
+        if dt >= 1.0:
+            fps = self.car_image_frame_count / dt
+            self.car_image_frame_count = 0
+            self.car_image_last_time = now
+            if hasattr(self, "car_image_fps_edit"):
+                self.car_image_fps_edit.setText(f"{fps:.1f} FPS")
+        if hasattr(self, "car_image_status_edit"):
+            self.car_image_status_edit.setText(f"{channel}图像正常")
+        if hasattr(self, "car_image_size_edit"):
+            type_name = {0x01: "BIN", 0x02: "GRAY", 0x03: "RGB565"}.get(camera_type, f"TYPE{camera_type}")
+            self.car_image_size_edit.setText(f"{width}x{height} {type_name}")
+        if hasattr(self, "car_raw_edit"):
+            self.car_raw_edit.setText(f"逐飞图像 {width}x{height} type={camera_type} bytes={len(data)}")
 
     def handle_parsed(self, parsed):
         if not parsed:
@@ -1544,10 +3501,33 @@ class MainWindow(QMainWindow):
                 self.update_tuning_status()
             except (TypeError, ValueError):
                 pass
+        elif parsed.get("kind") == "PWMSTAT":
+            if lat is not None and lon is not None:
+                self.lat_edit.setText(f"{lat:.8f}")
+                self.lon_edit.setText(f"{lon:.8f}")
+                self.update_map_point(lat, lon, "PWMSTAT")
+            heading = parsed.get("heading")
+            try:
+                self.current_course = float(heading)
+                self.compass_widget.set_heading(self.current_course)
+            except (TypeError, ValueError):
+                pass
+            if hasattr(self, "steer_pwm_edit"):
+                self.pwm_status_edit.setText(
+                    f"转向{parsed.get('steer_pwm', '-')}, 油门{parsed.get('throttle_pwm', '-')}, 启用{parsed.get('enable', '-')}"
+                )
+            self.update_tuning_status()
+        elif parsed.get("kind") == "TX":
+            # 32 端收到完整帧后回传 $TX，单独放进发送日志方便核对无线链路。
+            self.send_log.appendPlainText(f"[32接收确认] {parsed.get('raw', '-')}")
+        elif parsed.get("kind") == "PWM_ECHO":
+            # 32 端原封不动回传收到的 PWM 指令。
+            self.send_log.appendPlainText(f"[32原样回传] {parsed.get('raw', '-')}")
 
     def closeEvent(self, event):
         self.disconnect_serial()
         self.disconnect_boat_serial()
+        self.disconnect_smartcar_link()
         event.accept()
 
 
