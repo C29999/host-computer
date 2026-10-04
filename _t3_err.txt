@@ -1,0 +1,1 @@
+QWindowsWindow::setGeometry: Unable to set geometry 1280x800+1115+185 (frame: 1280x800+1115+185) on QWidgetWindow/"MainWindowClassWindow" on "\\.\DISPLAY1". Resulting geometry: 1600x1000+1115+185 (frame: 1600x1000+1115+185) margins: 0, 0, 0, 0 minimum size: 800x500 M
