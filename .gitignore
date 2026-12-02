@@ -1,10 +1,50 @@
+# Python / build output
 __pycache__/
 *.py[cod]
-
+.venv/
+venv/
+.pytest_cache/
 build/
 dist/
+/gnss_host.pydist/
 
-amap_config.json
+# Machine-specific configuration and vendor driver
+/amap_config.json
+/PCANBasic.dll
+.env
+.env.*
+!.env.example
 
+# Runtime data and diagnostics
 *.log
 *.tmp
+/recorded_data/
+/motor_logs/
+/saved_images/
+/ipm_preview/
+/_t*_err.txt
+/_t*_out.txt
+/crash_err.txt
+/crash_log.txt
+/smartcar_autotune_*.json
+/sch_*.png
+
+# Unrelated pages, tools and local capture-analysis drafts
+/1/
+/tools/cloudflared.exe
+/骂人次数*
+/curse_counter_state.json
+/track_understanding.html
+/analyze_frames.py
+/analyze_frames2.py
+/analyze_packet.py
+/check_align.py
+/check_new.py
+/check_tails.py
+/off16.py
+/overlay_both.py
+/overlay_new.py
+/overlay_test.py
+/test_binary_decode.py
+/test_binary_decode2.py
+/verify_parse.py

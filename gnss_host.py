@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -57,6 +58,7 @@ from PyQt5.QtWidgets import (
     QWidget,
     QShortcut,
     QStackedWidget,
+    QTabBar,
 )
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWebEngineWidgets import QWebEngineView
@@ -75,8 +77,8 @@ IPM_CALIBRATION_SCRIPT = Path(r"D:\code\tc264\calibrate_ipm_ls2k.py")
 IPM_CALIBRATION_CAPTURE_DIR = Path(r"D:\code\tc264\ipm_captures")
 TILE_DIR = RESOURCE_DIR / "assets" / "tiles" / "16"
 OSM_PATH = RESOURCE_DIR / "assets" / "school.osm"
-AMAP_KEY_DEFAULT = "fe76f3a78c7e5e2f7bbf98b78f1d345c"
-AMAP_SECURITY_DEFAULT = "fb5258d15490c0e4e5cb991540f4cfed"
+AMAP_KEY_DEFAULT = os.environ.get("AMAP_KEY", "")
+AMAP_SECURITY_DEFAULT = os.environ.get("AMAP_SECURITY_JS_CODE", "")
 
 
 class CompassWidget(QWidget):
@@ -644,9 +646,11 @@ class ImageInspectLabel(QLabel):
         if self.source_image is None or self.source_image.isNull():
             painter.setPen(QPen(QColor("#e0f7ff")))
             painter.drawText(self.rect(), Qt.AlignCenter, "暂无图像\n先连接智能车并接收摄像头数据")
+            painter.end()
             return
         draw = self.image_draw_rect()
         if not draw:
+            painter.end()
             return
         left, top, draw_w, draw_h, scale = draw
         pix = QPixmap.fromImage(self.source_image)
@@ -677,6 +681,7 @@ class ImageInspectLabel(QLabel):
             painter.setPen(QPen(QColor("#ffffff"), 1))
             painter.setBrush(QBrush(QColor("#ff2d55")))
             painter.drawEllipse(int(sx - 4), int(sy - 4), 8, 8)
+        painter.end()
 
 
 class ImageInspectDialog(QDialog):
@@ -801,6 +806,7 @@ class EdgeLineLabel(QLabel):
             painter.setPen(QPen(QColor("#4a6a7a")))
             painter.drawText(self.rect(), Qt.AlignCenter,
                              "边线监视\n等待 boundary 边线数据…")
+            painter.end()
             return
         # 默认显示完整图像坐标。近端调试图启用 auto_fit 时，视窗包住所有
         # 有效点并保留小边距；随后按画布比例扩展短边，绝不拉伸 x/y 坐标。
@@ -927,6 +933,7 @@ class EdgeLineLabel(QLabel):
                 painter.setPen(QPen(_col_map.get(side, QColor(255, 224, 102)), 0, Qt.DashLine))
                 painter.drawLine(0, sy, self.frame_w - 1, sy)
         painter.resetTransform()
+        painter.end()
 
 
 class AimErrorBar(QWidget):
@@ -993,7 +1000,7 @@ class EdgeMonitorDialog(QDialog):
     """综合调参界面：上方三块图像（二值图+边线 / 纯边线 / 鸟瞰图），下方数字调参区。"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("综合调参界面")
+        self.setWindowTitle("独立调参界面")
         self.resize(1880, 1040)
         self.setMinimumSize(1760, 980)
         self.setStyleSheet(
@@ -1016,7 +1023,7 @@ class EdgeMonitorDialog(QDialog):
         layout.setSpacing(7)
 
         heading = QHBoxLayout()
-        title = QLabel("综合调参界面")
+        title = QLabel("独立调参界面")
         title.setObjectName("edgeTitle")
         hint = QLabel("二值图+边线(实线) / 原图轨迹 + 近远端鸟瞰等距点 / 鸟瞰图")
         hint.setObjectName("edgeHint")
@@ -1137,6 +1144,18 @@ class EdgeMonitorDialog(QDialog):
         tune_layout.addWidget(self.ki_edit, 2, 1)
         tune_layout.addWidget(QLabel("Kd"), 3, 0)
         tune_layout.addWidget(self.kd_edit, 3, 1)
+        tune_layout.addWidget(QLabel("手动曝光"), 5, 0)
+        self.exposure_slider = QSlider(Qt.Horizontal)
+        self.exposure_slider.setRange(50, 1000)
+        self.exposure_slider.setValue(200)
+        self.exposure_value_label = QLabel("200")
+        self.exposure_slider.valueChanged.connect(lambda value: self.exposure_value_label.setText(str(value)))
+        self.exposure_slider.sliderReleased.connect(self._apply_exposure)
+        tune_layout.addWidget(self.exposure_slider, 5, 1)
+        tune_layout.addWidget(self.exposure_value_label, 5, 2)
+        exposure_btn = QPushButton("应用曝光")
+        exposure_btn.clicked.connect(self._apply_exposure)
+        tune_layout.addWidget(exposure_btn, 6, 0, 1, 3)
         apply_btn = QPushButton("下发参数")
         apply_btn.clicked.connect(self._apply_params)
         tune_layout.addWidget(apply_btn, 4, 0, 1, 2)
@@ -1151,6 +1170,12 @@ class EdgeMonitorDialog(QDialog):
         self._frame_w = 160
         self._frame_h = 120
         self._throttle_active = False
+
+    def _apply_exposure(self):
+        """下发手动曝光值；滑条释放或点击按钮时发送，避免拖动期间堆积 TCP 命令。"""
+        value = self.exposure_slider.value()
+        if self.parent() is not None and hasattr(self.parent(), "send_car_bytes"):
+            self.parent().send_car_bytes(f"$EXPOSURE,{value}\r\n".encode("ascii"), f"手动曝光={value}")
 
     def _apply_params(self):
         # 通过父窗口 TCP 通道下发参数（父窗口需实现 send_car_text 之类，未实现则仅打印）
@@ -1212,10 +1237,10 @@ class EdgeMonitorDialog(QDialog):
         # 鸟瞰坐标红/蓝线已从中间图移除（只看第三块鸟瞰监视），避免重复
         raw_only = {k: v for k, v in overlay.items()
                     if k in (0xFFE0, 0xFDC0, 0xA81F, 0x05FF, 0xFD20)}
-        # 板端调试链：完整近端轨迹 → 鸟瞰 → 7点平滑 → 2px 等距重采样。
-        # 鸟瞰重采样协议键独立于原图缓存：近左黄、近右橙、远左紫、远右浅蓝。
+        # 近端鸟瞰小图直接使用板端的完整迷宫轨迹：近左红、近右蓝。
+        # 不取等距重采样数组，确保原图找到的 39 个点逐点显示。
         near_resampled_bird = {k: v for k, v in overlay.items()
-                                if k in (0xFFE1, 0xFDC1, 0x07E0)}
+                                if k in (0xF800, 0x001F, 0x07E0)}
         # 误差参考须与前瞻点位于同一行：参考点固定 x=80、y 取前瞻点 y。
         # 这样线路居中时灰白参考十字和洋红前瞻十字完全重合。
         aim_pts = list(overlay.get(0xF81F, []))
@@ -1246,6 +1271,13 @@ class EdgeMonitorDialog(QDialog):
                 loss_map[0xFFE0] = lsegs
             if rsegs:
                 loss_map[0xFDC0] = rsegs
+        # 近端鸟瞰小图：红蓝天线贴左右边缘显示太宽，绕中心x=80收窄到0.5
+        _nBIRD_W = 160.0
+        _nCX = _nBIRD_W / 2.0
+        _nXS = 0.2
+        for _c in list(near_resampled_bird.keys()):
+            near_resampled_bird[_c] = [(_nCX + (x - _nCX) * _nXS, y)
+                                        for (x, y) in near_resampled_bird[_c]]
         self.edge_label.set_overlay(raw_only, width, height, loss_map,
                                     start_lines=[(ly, "L"), (ry, "R")])
         self.near_resample_edge_label.set_overlay(near_resampled_bird, 160, 120)
@@ -1259,8 +1291,8 @@ class EdgeMonitorDialog(QDialog):
         else:
             self.aim_error_bar.set_aim_x(None)
         self.near_resample_caption.setText(
-            f"近端：左 {len(near_resampled_bird.get(0xFFE1, []))} 点｜右 {len(near_resampled_bird.get(0xFDC1, []))} 点｜"
-            f"自动等比例满幅｜滚轮缩放/双击复位｜洋红=前瞻｜灰白=同前瞻行的图像中值(x=80)｜{lateral_error}")
+            f"近端完整轨迹：左 {len(near_resampled_bird.get(0xF800, []))} 点｜右 {len(near_resampled_bird.get(0x001F, []))} 点｜"
+            f"逐点鸟瞰显示｜滚轮缩放/双击复位｜洋红=前瞻｜灰白=同前瞻行的图像中值(x=80)｜{lateral_error}")
         self.far_resample_caption.setText(
             f"远端：左 {len(far_resampled_bird.get(0xA83F, []))} 点｜右 {len(far_resampled_bird.get(0x05DF, []))} 点")
 
@@ -1281,15 +1313,19 @@ class EdgeMonitorDialog(QDialog):
             bimg.fill(QColor(18, 22, 30))
         bp = QPainter(bimg)
         bp.setRenderHint(QPainter.Antialiasing)
-        # 鸟瞰二值图叠加平滑重采样轨迹；洋红十字=前瞻点，浅灰白十字=同一行 x=80 基准。
+        # 鸟瞰二值图叠加完整迷宫轨迹和重采样轨迹；洋红十字=前瞻点，浅灰白十字=同一行 x=80 基准。
         # 前瞻点最后绘制，居中重合时仍能看到洋红标记。
         for color565, pts in sorted(bird_overlay.items(), key=lambda item: item[0] == 0xF81F):
-            if not pts or color565 not in (0xFFE1, 0xFDC1, 0xA83F, 0x05DF, 0x07E0, 0xF81F, 0xBDF7):
+            if not pts or color565 not in (0xF800, 0x001F, 0xFFFF, 0x07FF,
+                                            0xFFE1, 0xFDC1, 0xA83F, 0x05DF,
+                                            0x07E0, 0xF81F, 0xBDF7):
                 continue
             valid = [(x, y) for (x, y) in pts
                      if 0 <= x < bw and 0 <= y < bh]
             if not valid:
                 continue
+            # 显示层保持原坐标（背景二值图和overlay点必须对齐，不再压缩）
+            valid = [(x, y) for (x, y) in valid]
             color = self.edge_label._rgb565(color565)
             bp.setPen(QPen(color, 1.4 if color565 in (0xF81F, 0xBDF7) else 0))
             bp.setBrush(color)
@@ -1298,7 +1334,16 @@ class EdgeMonitorDialog(QDialog):
                     bp.drawLine(int(x) - 3, int(y), int(x) + 3, int(y))
                     bp.drawLine(int(x), int(y) - 3, int(x), int(y) + 3)
                 continue
-            radius = 1.0 if color565 == 0x07E0 else 0.75
+            if color565 == 0x07E0:
+                # 中线：大点+十字，在鸟瞰图上明显区分于红蓝边线
+                bp.setPen(QPen(QColor(0, 255, 0), 1))
+                bp.setBrush(QColor(0, 255, 0))
+                for (x, y) in valid:
+                    bp.drawEllipse(QPointF(float(x), float(y)), 1.8, 1.8)
+                    bp.drawLine(int(x) - 3, int(y), int(x) + 3, int(y))
+                    bp.drawLine(int(x), int(y) - 3, int(x), int(y) + 3)
+                continue
+            radius = 0.75
             for (x, y) in valid:
                 bp.drawEllipse(QPointF(float(x), float(y)), radius, radius)
         # 起始行横线（鸟瞰坐标：黄=左、橙=右）
@@ -1314,10 +1359,14 @@ class EdgeMonitorDialog(QDialog):
             bp.setPen(QPen(QColor(96, 220, 255), 1, Qt.DashLine))
             bp.drawLine(0, _far_y, bw - 1, _far_y)
         bp.end()
-        pix = QPixmap.fromImage(bimg)
-        self.bird_label.setPixmap(pix.scaled(
-            self.bird_label.width(), self.bird_label.height(),
-            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        try:
+            pix = QPixmap.fromImage(bimg)
+            if not pix.isNull():
+                self.bird_label.setPixmap(pix.scaled(
+                    self.bird_label.width(), self.bird_label.height(),
+                    Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception as e:
+            print(f"[FLUSH-bird] setPixmap 异常: {e}")
 
         # 第一块：二值图 + 原图坐标原始边线（黄/橙像素点）+ 丢线 X 标记
         if raw_image is not None and not raw_image.isNull():
@@ -1381,10 +1430,14 @@ class EdgeMonitorDialog(QDialog):
                 painter.setPen(QPen(QColor(96, 220, 255), 1, Qt.DashLine))
                 painter.drawLine(0, _far_y, width - 1, _far_y)
             painter.end()
-            pix = QPixmap.fromImage(rgb)
-            self.left_label.setPixmap(pix.scaled(
-                self.left_label.width(), self.left_label.height(),
-                Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            try:
+                pix = QPixmap.fromImage(rgb)
+                if not pix.isNull():
+                    self.left_label.setPixmap(pix.scaled(
+                        self.left_label.width(), self.left_label.height(),
+                        Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            except Exception as e:
+                print(f"[FLUSH-left] setPixmap 异常: {e}")
 
         # 底部数据刷新
         parent = self.parent()
@@ -1403,6 +1456,10 @@ class EdgeMonitorDialog(QDialog):
         far_counts = getattr(parent, "car_far_counts", (-1, -1))
         fln_str = str(far_counts[0]) if far_counts and far_counts[0] >= 0 else "--"
         frn_str = str(far_counts[1]) if far_counts and far_counts[1] >= 0 else "--"
+        rc = getattr(parent, "car_resampled_counts", (-1, -1, -1)) if parent else (-1, -1, -1)
+        rln_str = str(rc[0]) if rc and rc[0] >= 0 else "--"
+        rrn_str = str(rc[1]) if rc and rc[1] >= 0 else "--"
+        mn_str = str(rc[2]) if rc and rc[2] >= 0 else "--"
         fly, fry = getattr(parent, "car_far_lstart", (-1, -1))[1] if parent else -1, \
                    getattr(parent, "car_far_rstart", (-1, -1))[1] if parent else -1
         ly_str = "--" if ly < 0 else str(ly)
@@ -1412,6 +1469,7 @@ class EdgeMonitorDialog(QDialog):
         self.stat_label.setText(
             f"FPS={fps}  阈值={th_str}\n"
             f"图传实点：近端 左={left_n} 右={right_n} | 远端 左={far_left_n} 右={far_right_n}\n"
+            f"重采样后：边线 左={rln_str} 右={rrn_str} | 中线={mn_str}\n"
             f"按行有效：远端 左={fln_str} 右={frn_str} | 近起 左={ly_str} 右={ry_str} | 远起 左={fly_str} 右={fry_str}")
 class OfflineMapWidget(QWidget):
     """Native Qt map canvas backed by downloaded 16-z zoom tiles."""
@@ -1878,6 +1936,13 @@ def parse_seekfree_binary_frames(buffer: bytes):
                     x = buffer[p]
                     y = buffer[p + 1]
                     p += 2
+                # 完整鸟瞰轨迹使用 UINT16 定点格式：值为鸟瞰坐标 × 16。
+                # 其它 UINT16 boundary 协议仍保持原有整数坐标含义。
+                if data_type == 0x01 and color in (0xF800, 0x001F, 0xFFFF, 0x07FF,
+                                                   0xA83F, 0x05DF, 0xF81F, 0xBDF7,
+                                                   0x07E0):
+                    x /= 16.0
+                    y /= 16.0
                 pts.append((x, y))
             if ok:
                 events.append(("boundary", {"color": color, "points": pts}))
@@ -1954,7 +2019,9 @@ def get_local_ipv4_addresses():
         text = f"{name} {ip}".lower()
         if "wi-fi" in text or "wlan" in text or "wireless" in text or "无线" in text:
             score -= 30
-        if ip.startswith("192.168.220."):
+        if ip == "192.168.146.248":
+            score -= 100   # 当前 LS2K0300 Wi-Fi 网段的上位机地址。
+        elif ip.startswith("192.168.220."):
             score -= 25
         elif ip.startswith("192.168."):
             score -= 15
@@ -2074,8 +2141,8 @@ def make_map_html(amap_key: str, security_js_code: str):
   <div id="click-capture"></div>
   <div id="map-missing">
     <div>
-      <b>高德地图还没配置 Key</b><br>
-      点击上方「地图配置」，填入高德 Web JS API Key 和 SecurityJsCode。<br>
+      <b id="map-error-title">高德地图还没配置 Key</b><br>
+      <span id="map-error-detail">点击上方「地图配置」，填入高德 Web JS API Key 和 SecurityJsCode。</span><br>
       串口解析仍然可正常使用。
     </div>
   </div>
@@ -2122,7 +2189,9 @@ def make_map_html(amap_key: str, security_js_code: str):
       }};
     }}
 
-    function showMissing() {{
+    function showMissing(title, detail) {{
+      document.getElementById("map-error-title").textContent = title || "高德地图还没配置 Key";
+      document.getElementById("map-error-detail").textContent = detail || "点击上方「地图配置」，填入高德 Web JS API Key 和 SecurityJsCode。";
       document.getElementById("map").style.display = "none";
       document.getElementById("map-missing").style.display = "flex";
     }}
@@ -2134,8 +2203,17 @@ def make_map_html(amap_key: str, security_js_code: str):
       }}
       const script = document.createElement("script");
       script.src = "https://webapi.amap.com/maps?v=2.0&plugin=AMap.ToolBar,AMap.Scale&key=" + encodeURIComponent(AMAP_KEY);
-      script.onload = initMap;
-      script.onerror = showMissing;
+      script.onload = function() {{
+        try {{
+          if (!window.AMap || !AMap.Map) throw new Error("地图 SDK 未就绪，请检查 Key 和 SecurityJsCode");
+          initMap();
+        }} catch (error) {{
+          showMissing("高德地图初始化失败", error.message);
+        }}
+      }};
+      script.onerror = function() {{
+        showMissing("高德地图加载失败", "请检查网络连接，再点击「重新加载」。");
+      }};
       document.head.appendChild(script);
     }}
 
@@ -2410,6 +2488,237 @@ class AmapConfigDialog(QDialog):
         }
 
 
+# ==============================================================================
+# dgm FOC 电机驱动 CAN 协议（对应 Firmware_app/Source/can.h / util.c）
+# 帧 ID = (NodeID << 6) | CMD，标准帧(11位)，数据小端序，最多 8 字节
+# ==============================================================================
+CAN_CMD = {
+    "MOTOR_DISABLE": 0,
+    "MOTOR_ENABLE": 1,
+    "SET_TORQUE": 2,
+    "SET_VELOCITY": 3,
+    "SET_POSITION": 4,
+    "SYNC": 5,
+    "CALIB_START": 6,
+    "CALIB_REPORT": 7,
+    "CALIB_ABORT": 8,
+    "ANTICOGGING_START": 9,
+    "ANTICOGGING_REPORT": 10,
+    "ANTICOGGING_ABORT": 11,
+    "SET_HOME": 12,
+    "ERROR_RESET": 13,
+    "GET_STATUSWORD": 14,
+    "STATUSWORD_REPORT": 15,
+    "GET_TORQUE": 16,
+    "GET_VELOCITY": 17,
+    "GET_POSITION": 18,
+    "GET_I_Q": 19,
+    "GET_VBUS": 20,
+    "GET_IBUS": 21,
+    "GET_POWER": 22,
+    "SET_CONFIG": 23,
+    "GET_CONFIG": 24,
+    "SAVE_ALL_CONFIG": 25,
+    "RESET_ALL_CONFIG": 26,
+    "GET_FW_VERSION": 50,
+    "WRITE_APP_BACK_START": 51,
+    "WRITE_APP_BACK": 52,
+    "CHECK_APP_BACK": 53,
+    "DFU_START": 54,
+    "HEARTBEAT": 63,
+}
+CAN_CMD_NAME = {v: k for k, v in CAN_CMD.items()}
+
+# 需要 4 字节 float 载荷的 SET 命令
+CAN_FLOAT_SET_CMDS = {"SET_TORQUE", "SET_VELOCITY", "SET_POSITION"}
+
+CAN_BAUDRATES = {
+    "250K": 250000,
+    "500K": 500000,
+    "800K": 800000,
+    "1000K": 1000000,
+}
+
+
+def can_pack_float(val):
+    """float -> 小端 4 字节（对应固件 float_to_data）"""
+    return struct.pack("<f", float(val))
+
+
+def can_pack_int32(val):
+    """int32 -> 小端 4 字节（对应固件 int32_to_data）"""
+    return struct.pack("<i", int(val))
+
+
+def can_pack_uint32(val):
+    """uint32 -> 小端 4 字节（对应固件 uint32_to_data）"""
+    return struct.pack("<I", int(val) & 0xFFFFFFFF)
+
+
+def can_unpack_float(data, off=0):
+    return struct.unpack("<f", bytes(data[off:off + 4]))[0]
+
+
+def can_unpack_int32(data, off=0):
+    return struct.unpack("<i", bytes(data[off:off + 4]))[0]
+
+
+def can_unpack_uint32(data, off=0):
+    return struct.unpack("<I", bytes(data[off:off + 4]))[0]
+
+
+def can_build_frame_id(node_id, cmd):
+    return ((node_id & 0x1F) << 6) | (cmd & 0x3F)
+
+
+def can_parse_frame_id(frame_id):
+    return ((frame_id >> 6) & 0x1F), (frame_id & 0x3F)
+
+
+class CANWorker:
+    """通过 python-can (PCAN 接口) 访问 USBCAN-UCP100 的线程。
+
+    复用主窗口的 queue_out 队列，消息格式 (kind, channel, payload)：
+      - ("can_status", "CAN", 文本)     连接/断开/错误状态
+      - ("can_rx", "CAN", (frame_id, data_bytes))  收到的报文
+      - ("can_tx", "CAN", (frame_id, data_bytes))  发出的报文（回显）
+    """
+
+    def __init__(self, channel_name, bitrate, node_id, queue_out):
+        self.channel_name = channel_name
+        self.bitrate = bitrate
+        self.node_id = node_id
+        self.queue_out = queue_out
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.bus = None
+        # 原始数据日志（完整记录 TX/RX，不做任何过滤）
+        self.log_fh = None
+        self.log_lock = threading.Lock()
+
+    def start(self):
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def start_logging(self, path):
+        """开启原始数据记录（线程安全）。"""
+        with self.log_lock:
+            try:
+                if self.log_fh is not None:
+                    self.log_fh.close()
+                self.log_fh = open(path, "w", encoding="utf-8")
+            except Exception as e:
+                self.log_fh = None
+                raise e
+
+    def stop_logging(self):
+        """关闭原始数据记录。"""
+        with self.log_lock:
+            if self.log_fh is not None:
+                try:
+                    self.log_fh.close()
+                except Exception:
+                    pass
+                self.log_fh = None
+
+    def _write_log(self, direction, frame_id, data):
+        """写一行原始数据：时间戳 方向 ID DLC DATA(hex)。"""
+        fh = self.log_fh
+        if fh is None:
+            return
+        try:
+            ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            hex_data = " ".join(f"{b:02X}" for b in data) if data else "-"
+            line = f"{ts} [{direction}] ID=0x{frame_id & 0x7FF:03X} DLC={len(data)} DATA={hex_data}\n"
+            with self.log_lock:
+                if self.log_fh is not None:
+                    self.log_fh.write(line)
+                    self.log_fh.flush()
+        except Exception:
+            pass
+
+    def stop(self):
+        self.stop_event.set()
+        if self.bus is not None:
+            try:
+                self.bus.shutdown()
+            except Exception:
+                pass
+            self.bus = None
+        self.stop_logging()
+
+    def send(self, frame_id, data=b""):
+        """发送一帧。data 为 bytes（0~8 字节）"""
+        if self.bus is None:
+            raise RuntimeError("CAN 未连接")
+        try:
+            import can
+            msg = can.Message(arbitration_id=frame_id & 0x7FF,
+                              is_extended_id=False,
+                              data=bytes(data[:8]))
+            self.bus.send(msg)
+            self._write_log("TX", frame_id, bytes(data[:8]))
+        except Exception as e:
+            raise RuntimeError(f"CAN 发送失败: {e}")
+
+    def run(self):
+        # 确保 PCANBasic.dll 可被 python-can 找到：把程序目录/运行目录加入 DLL 搜索路径
+        try:
+            import ctypes
+            import os as _os
+            for _d in (BASE_DIR, RUN_DIR):
+                if _d is not None and (_d / "PCANBasic.dll").exists():
+                    _os.add_dll_directory(str(_d))
+        except Exception:
+            pass
+
+        try:
+            import can
+        except Exception as e:
+            self.queue_out.put(("can_status", self.channel_name,
+                                f"缺少 python-can 库: {e}"))
+            return
+
+        try:
+            self.bus = can.interface.Bus(
+                interface="pcan",
+                channel="PCAN_USBBUS1",
+                bitrate=self.bitrate,
+            )
+        except Exception as e:
+            self.queue_out.put(("can_status", self.channel_name,
+                                f"CAN 打开失败: {e}"))
+            self.bus = None
+            return
+
+        self.queue_out.put(("can_status", self.channel_name,
+                            f"已连接 PCAN_USBBUS1 @ {self.bitrate // 1000}Kbps"))
+
+        while not self.stop_event.is_set():
+            try:
+                msg = self.bus.recv(timeout=0.2)
+            except Exception as e:
+                self.queue_out.put(("can_status", self.channel_name,
+                                    f"CAN 读取失败: {e}"))
+                break
+
+            if msg is not None:
+                data = bytes(msg.data) if msg.data is not None else b""
+                # 原始数据记录（完整 RX，不经过任何过滤）
+                self._write_log("RX", msg.arbitration_id, data)
+                # 把帧类型信息也一并传出去，方便日志区分普通帧/错误帧/远程帧
+                meta = {
+                    "is_error_frame": bool(getattr(msg, "is_error_frame", False)),
+                    "is_remote_frame": bool(getattr(msg, "is_remote_frame", False)),
+                    "is_extended_id": bool(getattr(msg, "is_extended_id", False)),
+                }
+                self.queue_out.put(("can_rx", self.channel_name,
+                                    (msg.arbitration_id, data, meta)))
+
+        self.queue_out.put(("can_status", self.channel_name, "已断开"))
+
+
 class SerialWorker:
     def __init__(self, channel, port, baud, queue_out):
         self.channel = channel
@@ -2643,6 +2952,268 @@ class SmartCarTcpListener:
             self.queue_out.put(("car_listen", "stopped", "侦听已停止"))
 
 
+class MotorControlDialog(QDialog):
+    """电机独立控制面板：承载电机控制/目标设置/模式切换/其他命令/手动发送，空间充足不挤压。"""
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle("电机控制面板")
+        self.resize(460, 720)
+        self.setStyleSheet(
+            "QDialog { background:#071827; color:#e5f6ff; } "
+            "QGroupBox { border:1px solid #276581; border-radius:7px; margin-top:12px; padding-top:10px; font-weight:700; } "
+            "QGroupBox::title { color:#7dd3fc; left:10px; padding:0 4px; } "
+            "QLabel { color:#cdeeff; } "
+            "QLineEdit { color:#fff3a3; background:#102b3d; border:1px solid #3b7895; border-radius:4px; padding:5px; } "
+            "QPushButton { background:#0e7490; color:white; border-radius:5px; padding:8px; font-weight:700; } "
+            "QPushButton:hover { background:#0891b2; } "
+            "QComboBox { background:#102b3d; color:#fff3a3; border:1px solid #3b7895; border-radius:4px; padding:4px; } "
+            "QCheckBox { color:#dff6ff; }"
+        )
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        # 电机控制（使能/失能/设零点/错误复位）
+        enable_group = QGroupBox("电机控制")
+        enable_layout = QGridLayout(enable_group)
+        enable_btn = QPushButton("使能")
+        enable_btn.clicked.connect(lambda: self.owner._send_motor_cmd("MOTOR_ENABLE"))
+        disable_btn = QPushButton("失能")
+        disable_btn.clicked.connect(lambda: self.owner._send_motor_cmd("MOTOR_DISABLE"))
+        home_btn = QPushButton("设零点")
+        home_btn.clicked.connect(lambda: self.owner._send_motor_cmd("SET_HOME"))
+        reset_err_btn = QPushButton("错误复位")
+        reset_err_btn.clicked.connect(lambda: self.owner._send_motor_cmd("ERROR_RESET"))
+        enable_layout.addWidget(enable_btn, 0, 0)
+        enable_layout.addWidget(disable_btn, 0, 1)
+        enable_layout.addWidget(home_btn, 1, 0)
+        enable_layout.addWidget(reset_err_btn, 1, 1)
+        root.addWidget(enable_group)
+
+        # 目标设置
+        target_group = QGroupBox("目标设置")
+        target_layout = QGridLayout(target_group)
+        target_layout.setVerticalSpacing(8)
+        target_layout.addWidget(QLabel("模式"), 0, 0)
+        self.target_mode_combo = QComboBox()
+        self.target_mode_combo.addItems(["速度", "扭矩", "位置"])
+        target_layout.addWidget(self.target_mode_combo, 0, 1)
+        target_layout.addWidget(QLabel("目标值"), 1, 0)
+        self.target_value_edit = QLineEdit("1.0")
+        target_layout.addWidget(self.target_value_edit, 1, 1)
+        send_target_btn = QPushButton("发送目标")
+        send_target_btn.clicked.connect(self.send_target)
+        target_layout.addWidget(send_target_btn, 2, 0, 1, 2)
+        root.addWidget(target_group)
+
+        # 控制模式切换
+        ctrl_group = QGroupBox("控制模式切换")
+        ctrl_layout = QHBoxLayout(ctrl_group)
+        self.ctrl_mode_combo = QComboBox()
+        self.ctrl_mode_combo.addItem("速度模式", 1)
+        self.ctrl_mode_combo.addItem("扭矩模式", 0)
+        self.ctrl_mode_combo.addItem("位置模式(滤波)", 2)
+        self.ctrl_mode_combo.addItem("位置模式(轨迹)", 3)
+        self.ctrl_mode_combo.addItem("开环模式(测试)", 4)
+        ctrl_layout.addWidget(self.ctrl_mode_combo, 1)
+        ctrl_apply_btn = QPushButton("切换模式")
+        ctrl_apply_btn.clicked.connect(self.switch_control_mode)
+        ctrl_layout.addWidget(ctrl_apply_btn)
+        root.addWidget(ctrl_group)
+
+        # 电流限幅设置（current_limit，字段索引7）
+        curlim_group = QGroupBox("电流限幅设置")
+        curlim_layout = QHBoxLayout(curlim_group)
+        curlim_layout.addWidget(QLabel("current_limit(A)"))
+        self.cur_limit_edit = QLineEdit("20")
+        curlim_layout.addWidget(self.cur_limit_edit, 1)
+        curlim_apply_btn = QPushButton("设置")
+        curlim_apply_btn.clicked.connect(self.set_current_limit)
+        curlim_layout.addWidget(curlim_apply_btn)
+        root.addWidget(curlim_group)
+
+        # 其他命令
+        other_group = QGroupBox("其他命令")
+        other_layout = QVBoxLayout(other_group)
+        self.cmd_combo = QComboBox()
+        cmd_items = [
+            ("读取状态字", "GET_STATUSWORD"),
+            ("读取固件版本", "GET_FW_VERSION"),
+            ("保存配置", "SAVE_ALL_CONFIG"),
+            ("恢复默认配置", "RESET_ALL_CONFIG"),
+            ("标定开始", "CALIB_START"),
+            ("标定中止", "CALIB_ABORT"),
+            ("抗齿槽开始", "ANTICOGGING_START"),
+            ("抗齿槽中止", "ANTICOGGING_ABORT"),
+        ]
+        for label, cmd in cmd_items:
+            self.cmd_combo.addItem(label, cmd)
+        other_layout.addWidget(self.cmd_combo)
+        send_other_btn = QPushButton("发送命令")
+        send_other_btn.clicked.connect(lambda: self.owner._send_motor_cmd(self.cmd_combo.currentData()))
+        other_layout.addWidget(send_other_btn)
+        root.addWidget(other_group)
+
+        # 手动发送
+        manual_group = QGroupBox("手动发送")
+        manual_layout = QVBoxLayout(manual_group)
+        manual_row1 = QHBoxLayout()
+        manual_row1.addWidget(QLabel("帧ID(hex)"))
+        self.send_id_edit = QLineEdit("0x041")
+        manual_row1.addWidget(self.send_id_edit, 1)
+        manual_layout.addLayout(manual_row1)
+        manual_row2 = QHBoxLayout()
+        manual_row2.addWidget(QLabel("数据(hex)"))
+        self.send_data_edit = QLineEdit("")
+        manual_row2.addWidget(self.send_data_edit, 1)
+        manual_layout.addLayout(manual_row2)
+        manual_send_btn = QPushButton("发送帧")
+        manual_send_btn.clicked.connect(self.send_manual)
+        manual_layout.addWidget(manual_send_btn)
+        root.addWidget(manual_group)
+
+        root.addStretch(1)
+
+    def send_target(self):
+        self.owner.can_target_mode_combo = self.target_mode_combo
+        self.owner.can_target_value_edit = self.target_value_edit
+        self.owner.send_can_target()
+
+    def switch_control_mode(self):
+        self.owner.can_ctrl_mode_combo = self.ctrl_mode_combo
+        self.owner.switch_control_mode()
+
+    def set_current_limit(self):
+        self.owner.cur_limit_edit = self.cur_limit_edit
+        self.owner.set_current_limit()
+
+    def send_manual(self):
+        self.owner.can_send_id_edit = self.send_id_edit
+        self.owner.can_send_data_edit = self.send_data_edit
+        self.owner.send_can_manual()
+
+
+class SmartCarPidTuningDialog(QDialog):
+    """独立三环调参窗口：不承载图像显示，只负责板端控制与实时状态。"""
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle("智能车三环独立调参")
+        self.resize(760, 720)
+        self.setStyleSheet("QDialog { background:#071827; color:#e5f6ff; } QGroupBox { border:1px solid #276581; border-radius:7px; margin-top:10px; padding-top:8px; font-weight:700; } QGroupBox::title { color:#7dd3fc; left:10px; padding:0 4px; } QLabel { color:#cdeeff; } QLineEdit { color:#fff3a3; background:#102b3d; border:1px solid #3b7895; border-radius:4px; padding:3px; } QPushButton { background:#0e7490; color:white; border-radius:5px; padding:7px; font-weight:700; } QPushButton:hover { background:#0891b2; } QCheckBox { color:#dff6ff; }")
+        root = QVBoxLayout(self)
+        self.edits = {}
+        self.sliders = {}
+        self.status = QLabel("等待板端实时数据")
+        self.status.setStyleSheet("background:#0b2941; color:#fef08a; padding:8px; border-radius:5px; font-family:Consolas;")
+
+        speed_box = QGroupBox("左右速度环：增量 PID")
+        speed_grid = QGridLayout(speed_box)
+        self._add_pid_row(speed_grid, 0, "左轮 Kp", "left_kp", 12.0, 30.0)
+        self._add_pid_row(speed_grid, 1, "左轮 Ki", "left_ki", 2.0, 10.0)
+        self._add_pid_row(speed_grid, 2, "左轮 Kd", "left_kd", 6.0, 100.0)
+        self._add_pid_row(speed_grid, 3, "右轮 Kp", "right_kp", 12.0, 30.0)
+        self._add_pid_row(speed_grid, 4, "右轮 Ki", "right_ki", 2.0, 10.0)
+        self._add_pid_row(speed_grid, 5, "右轮 Kd", "right_kd", 6.0, 100.0)
+        send_speed_pid = QPushButton("发送左右速度 PID")
+        send_speed_pid.clicked.connect(self.send_speed_pid)
+        speed_grid.addWidget(send_speed_pid, 6, 0, 1, 3)
+        root.addWidget(speed_box)
+
+        control_box = QGroupBox("循迹串级：图像外环 P + 角速度内环 PD")
+        control_grid = QGridLayout(control_box)
+        self._add_pid_row(control_grid, 0, "图像外环 gp", "steering_kp", 3.0, 20.0)
+        self._add_pid_row(control_grid, 1, "角速度 Kp", "gyro_kp", 5.0, 20.0)
+        self._add_pid_row(control_grid, 2, "角速度 Kd", "gyro_kd", 3.0, 10.0)
+        send_control_pid = QPushButton("发送外环与角速度 PID")
+        send_control_pid.clicked.connect(self.send_control_pid)
+        control_grid.addWidget(send_control_pid, 3, 0, 1, 3)
+        root.addWidget(control_box)
+
+        run_box = QGroupBox("发车、停车与环路使能")
+        run_grid = QGridLayout(run_box)
+        self.left_speed = QLineEdit("80")
+        self.right_speed = QLineEdit("80")
+        run_grid.addWidget(QLabel("左轮目标"), 0, 0); run_grid.addWidget(self.left_speed, 0, 1)
+        run_grid.addWidget(QLabel("右轮目标"), 0, 2); run_grid.addWidget(self.right_speed, 0, 3)
+        self.steering_enabled = QCheckBox("启用图像外环 2 ms")
+        self.gyro_enabled = QCheckBox("启用角速度环 5 ms")
+        self.speed_enabled = QCheckBox("启用速度环 10 ms")
+        self.speed_enabled.setChecked(True)
+        run_grid.addWidget(self.steering_enabled, 1, 0, 1, 2)
+        run_grid.addWidget(self.gyro_enabled, 1, 2, 1, 2)
+        run_grid.addWidget(self.speed_enabled, 2, 0, 1, 2)
+        control_btn = QPushButton("下发环路使能")
+        control_btn.clicked.connect(self.send_enable)
+        run_btn = QPushButton("发车")
+        run_btn.setStyleSheet("background:#15803d; color:white; padding:7px; font-weight:700;")
+        run_btn.clicked.connect(self.run_car)
+        stop_btn = QPushButton("停车")
+        stop_btn.setStyleSheet("background:#b91c1c; color:white; padding:7px; font-weight:700;")
+        stop_btn.clicked.connect(lambda: self.owner.send_to_gnss_from_car_page("$STOP"))
+        run_grid.addWidget(control_btn, 2, 2); run_grid.addWidget(run_btn, 3, 0, 1, 2); run_grid.addWidget(stop_btn, 3, 2, 1, 2)
+        root.addWidget(run_box)
+
+        exposure_box = QGroupBox("摄像头手动曝光")
+        exposure_layout = QHBoxLayout(exposure_box)
+        self.exposure_slider = QSlider(Qt.Horizontal)
+        self.exposure_slider.setRange(50, 1000); self.exposure_slider.setValue(200)
+        self.exposure_label = QLabel("200")
+        self.exposure_slider.valueChanged.connect(lambda value: self.exposure_label.setText(str(value)))
+        self.exposure_slider.sliderReleased.connect(self.send_exposure)
+        exposure_btn = QPushButton("应用曝光")
+        exposure_btn.clicked.connect(self.send_exposure)
+        exposure_layout.addWidget(QLabel("曝光")); exposure_layout.addWidget(self.exposure_slider, 1); exposure_layout.addWidget(self.exposure_label); exposure_layout.addWidget(exposure_btn)
+        root.addWidget(exposure_box)
+        root.addWidget(self.status)
+        self.timer = QTimer(self); self.timer.timeout.connect(self.refresh_status); self.timer.start(150)
+
+    def _add_pid_row(self, layout, row, label, key, value, maximum):
+        edit = QLineEdit(f"{value:.2f}"); edit.setFixedWidth(78)
+        slider = QSlider(Qt.Horizontal); slider.setRange(0, 1000); slider.setValue(round(value / maximum * 1000))
+        slider.valueChanged.connect(lambda raw, k=key, e=edit, m=maximum: e.setText(f"{raw * m / 1000.0:.3f}"))
+        self.edits[key] = edit; self.sliders[key] = slider
+        layout.addWidget(QLabel(label), row, 0); layout.addWidget(slider, row, 1); layout.addWidget(edit, row, 2)
+
+    def _float(self, key):
+        return float(self.edits[key].text().strip())
+
+    def send_speed_pid(self):
+        try:
+            values = [self._float(key) for key in ("left_kp", "left_ki", "left_kd", "right_kp", "right_ki", "right_kd")]
+        except ValueError:
+            self.status.setText("速度 PID 参数格式错误"); return
+        self.owner.send_to_gnss_from_car_page("$CARPID," + ",".join(f"{v:.3f}" for v in values))
+
+    def send_control_pid(self):
+        try:
+            gp, gyro_kp, gyro_kd = self._float("steering_kp"), self._float("gyro_kp"), self._float("gyro_kd")
+        except ValueError:
+            self.status.setText("串级 PID 参数格式错误"); return
+        self.owner.send_to_gnss_from_car_page(f"$CTRLPID,{gp:.3f},0.000,{gyro_kp:.3f},{gyro_kd:.3f}")
+
+    def send_enable(self):
+        self.owner.send_to_gnss_from_car_page(f"$CTRL,{int(self.steering_enabled.isChecked())},{int(self.gyro_enabled.isChecked())},{int(self.speed_enabled.isChecked())}")
+
+    def run_car(self):
+        try:
+            left, right = int(self.left_speed.text()), int(self.right_speed.text())
+        except ValueError:
+            self.status.setText("目标速度必须是整数"); return
+        self.owner.send_to_gnss_from_car_page(f"$RUN,{max(0,left)},{max(0,right)},{int(self.steering_enabled.isChecked())},{int(self.gyro_enabled.isChecked())}")
+
+    def send_exposure(self):
+        self.owner.send_to_gnss_from_car_page(f"$EXPOSURE,{self.exposure_slider.value()}")
+
+    def refresh_status(self):
+        enc = getattr(self.owner, "car_speed_debug", None)
+        pwm_l = getattr(self.owner, "car_left_pwm", "-")
+        pwm_r = getattr(self.owner, "car_right_pwm", "-")
+        if enc and len(enc) >= 2:
+            self.status.setText(f"编码器(10ms)：左={enc[0]} 右={enc[1]}    PWM：左={pwm_l} 右={pwm_r}")
+        else:
+            self.status.setText(f"等待 $ENC 数据    PWM：左={pwm_l} 右={pwm_r}")
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2693,8 +3264,24 @@ class MainWindow(QMainWindow):
         self.car_net_socket = None
         self.car_net_receiver = None
         self.car_tcp_listener = None
+        self.can_worker = None
+        self.can_baud_combo = None
+        self.can_node_id_edit = None
+        self.can_status_edit = None
+        self.can_log = None
+        self.can_send_id_edit = None
+        self.can_send_data_edit = None
+        self.can_cmd_combo = None
+        self.can_target_mode_combo = None
+        self.can_target_value_edit = None
+        self.can_ctrl_mode_combo = None
+        self.motor_control_dialog = None
+        self.can_monitor_check = None
+        self.motor_scope = None
+        self.motor_value_edits = {}
         self.car_udp_target = None
         self.car_connect_btn = None
+        self.car_pid_tuning_dialog = None
         self.car_recording = False
         self.recording = False
         self.video_writer = None
@@ -2740,8 +3327,8 @@ class MainWindow(QMainWindow):
         self.page_stack = QStackedWidget()
 
         self._build_ui()
-        # self.refresh_ports()  # 主界面已删，暂时注释
-        # QTimer.singleShot(500, self.reload_map)  # 主界面已删，暂时注释
+        self.refresh_ports()
+        QTimer.singleShot(500, self.reload_map)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll_queue)
@@ -2752,8 +3339,9 @@ class MainWindow(QMainWindow):
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         self.undo_shortcut.setContext(Qt.ApplicationShortcut)
         self.undo_shortcut.activated.connect(self.undo_map_action)
-        # self.auto_gps_send.toggled.connect(self.auto_send_toggled)  # 主界面已删
-        # self.manual_mark_mode.toggled.connect(self.set_manual_mark_mode)  # 主界面已删
+        self.auto_gps_send.toggled.connect(self.auto_send_toggled)
+        self.manual_mark_mode.toggled.connect(self.set_manual_mark_mode)
+        self.map_view.loadFinished.connect(self.on_map_loaded)
 
     def _build_ui(self):
         root = QWidget()
@@ -2931,6 +3519,26 @@ class MainWindow(QMainWindow):
         title_bar.mouseMoveEvent = self.title_mouse_move
         title_bar.mouseReleaseEvent = self.title_mouse_release
         main.addWidget(title_bar)
+
+        self.page_tabs = QTabBar()
+        self.page_tabs.setObjectName("pageTabs")
+        self.page_tabs.setExpanding(False)
+        self.page_tabs.setDrawBase(False)
+        self.page_tabs.setStyleSheet("""
+            QTabBar::tab {
+                color: #15324a;
+                background: rgba(255, 255, 255, 180);
+                padding: 8px 18px;
+                margin: 0 3px;
+                border-radius: 6px;
+                font-weight: 700;
+            }
+            QTabBar::tab:selected { color: white; background: #167bb5; }
+            QTabBar::tab:hover:!selected { background: #d9f1ff; }
+        """)
+        for label in ("主界面", "航模调参", "智能车调试", "电机调试"):
+            self.page_tabs.addTab(label)
+        main.addWidget(self.page_tabs)
         
         content = QWidget()
         content.setStyleSheet("background: transparent;")
@@ -3016,9 +3624,6 @@ class MainWindow(QMainWindow):
         clear_btn = QPushButton("清屏")
         clear_btn.clicked.connect(self.clear_screen)
         controls.addWidget(clear_btn)
-        model_tune_btn = QPushButton("航模调参")
-        model_tune_btn.clicked.connect(self.open_tuning_page)
-        controls.addWidget(model_tune_btn)
         controls.addWidget(self.auto_gps_send)
         controls.addStretch(1)
         header.addLayout(controls)
@@ -3070,8 +3675,17 @@ class MainWindow(QMainWindow):
         log_layout.addWidget(send_group)
         log_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        map_group = QGroupBox("离线地图")
+        map_group = QGroupBox("高德地图（在线）")
         map_layout = QVBoxLayout(map_group)
+        map_controls = QHBoxLayout()
+        map_config_btn = QPushButton("地图配置")
+        map_config_btn.clicked.connect(self.open_map_config)
+        map_reload_btn = QPushButton("重新加载")
+        map_reload_btn.clicked.connect(self.reload_map)
+        map_controls.addWidget(map_config_btn)
+        map_controls.addWidget(map_reload_btn)
+        map_controls.addStretch(1)
+        map_layout.addLayout(map_controls)
         mark_controls = QHBoxLayout()
         self.mark_lat_edit.setPlaceholderText("纬度，例如 30.729968")
         self.mark_lon_edit.setPlaceholderText("经度，例如 103.946800")
@@ -3090,11 +3704,473 @@ class MainWindow(QMainWindow):
         splitter.addWidget(map_group)
         splitter.setSizes([560, 560])
         content_layout.addWidget(splitter, 1)
-        self.page_stack.addWidget(self.build_smartcar_page())
-        self.page_stack.setCurrentIndex(0)  # 直接显示智能车
+        self.page_stack.addWidget(content)  # index 0 = 航模首页（地图界面）
+        self.page_stack.addWidget(self.build_tuning_page())  # index 1 = 航模调参（二级页）
+        self.page_stack.addWidget(self.build_smartcar_page())  # index 2 = 智能车
+        self.page_stack.addWidget(self.build_motor_page())  # index 3 = 电机调试
+        self.page_tabs.currentChanged.connect(self.page_stack.setCurrentIndex)
+        self.page_stack.currentChanged.connect(self.page_tabs.setCurrentIndex)
+        self.page_stack.setCurrentIndex(0)  # 启动显示航模首页（地图）
         
         main.addWidget(self.page_stack, 1)
         self.setCentralWidget(root)
+
+    def build_motor_page(self):
+        """电机调试页面：连接 USBCAN-UCP100，调试 dgm FOC 电机驱动，实时波形显示。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 0, 10, 10)
+        layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        tuning_btn = QPushButton("航模")
+        tuning_btn.clicked.connect(self.open_main_page)
+        car_btn = QPushButton("智能车")
+        car_btn.clicked.connect(self.open_smartcar_page)
+        motor_btn = QPushButton("电机")
+        motor_btn.clicked.connect(self.open_can_page)
+        title_label = QLabel("电机调试（dgm FOC 驱动）")
+        title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
+        title_row.addWidget(title_label)
+        title_row.addStretch(1)
+        title_row.addWidget(tuning_btn)
+        title_row.addWidget(car_btn)
+        title_row.addWidget(motor_btn)
+        layout.addLayout(title_row)
+
+        # 连接控制行
+        conn_group = QGroupBox("连接设置")
+        conn_layout = QHBoxLayout(conn_group)
+        conn_layout.addWidget(QLabel("波特率"))
+        self.can_baud_combo = QComboBox()
+        self.can_baud_combo.addItems(["250K", "500K", "800K", "1000K"])
+        self.can_baud_combo.setCurrentText("500K")
+        conn_layout.addWidget(self.can_baud_combo)
+        conn_layout.addSpacing(12)
+        conn_layout.addWidget(QLabel("Node ID"))
+        self.can_node_id_edit = QLineEdit("1")
+        self.can_node_id_edit.setFixedWidth(60)
+        conn_layout.addWidget(self.can_node_id_edit)
+        conn_layout.addSpacing(12)
+        connect_btn = QPushButton("连接电机")
+        connect_btn.clicked.connect(self.connect_can)
+        conn_layout.addWidget(connect_btn)
+        disconnect_btn = QPushButton("断开")
+        disconnect_btn.clicked.connect(self.disconnect_can)
+        conn_layout.addWidget(disconnect_btn)
+        conn_layout.addSpacing(16)
+        # 实时监控开关（默认关闭，避免物理层异常时自动刷屏加剧 bus-off）
+        self.can_monitor_check = QCheckBox("实时监控")
+        self.can_monitor_check.setChecked(False)
+        self.can_monitor_check.toggled.connect(self._on_monitor_toggled)
+        conn_layout.addWidget(self.can_monitor_check)
+        # 精简日志开关：隐藏轮询 GET 回帧，只显示命令反馈和异常
+        self.can_quiet_check = QCheckBox("精简日志")
+        self.can_quiet_check.setChecked(True)
+        conn_layout.addWidget(self.can_quiet_check)
+        conn_layout.addStretch(1)
+        layout.addWidget(conn_group)
+
+        # 状态行
+        status_group = QGroupBox("连接状态")
+        status_layout = QHBoxLayout(status_group)
+        self.can_status_edit = QLineEdit("未连接")
+        self.can_status_edit.setReadOnly(True)
+        self.can_status_edit.setStyleSheet("color: #0f766e; font-weight: 700; background: transparent;")
+        status_layout.addWidget(self.can_status_edit)
+        layout.addWidget(status_group)
+
+        # 实时数值显示行（速度/位置/扭矩/Iq/Vbus/Ibus/功率/状态）
+        value_group = QGroupBox("实时状态")
+        value_layout = QHBoxLayout(value_group)
+        self.motor_value_edits = {}
+        value_items = [
+            ("vel", "速度(turn/s)", "#00F5FF"),
+            ("pos", "位置(turn)", "#FFE600"),
+            ("torque", "扭矩(N·m)", "#FF4FD8"),
+            ("iq", "Iq电流(A)", "#39FF14"),
+            ("vbus", "母线电压(V)", "#FF3B30"),
+            ("ibus", "母线电流(A)", "#B388FF"),
+            ("power", "功率(W)", "#FF9F0A"),
+            ("state", "状态", "#FFFFFF"),
+        ]
+        for key, label, color in value_items:
+            box = QVBoxLayout()
+            name = QLabel(label)
+            name.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 11px;")
+            edit = QLineEdit("-")
+            edit.setReadOnly(True)
+            edit.setStyleSheet(f"color: {color}; font-weight: 900; background: rgba(0,0,0,80); border: 1px solid rgba(255,255,255,40);")
+            self.motor_value_edits[key] = edit
+            box.addWidget(name)
+            box.addWidget(edit)
+            value_layout.addLayout(box)
+        layout.addWidget(value_group)
+
+        # 波形显示
+        scope_group = QGroupBox("实时波形")
+        scope_layout = QVBoxLayout(scope_group)
+        self.motor_scope = SmartCarScopeWidget()
+        self.motor_scope.setMinimumHeight(240)
+        self.motor_scope.setStyleSheet(
+            "background-color: rgba(4, 22, 42, 145); "
+            "border: 1px solid rgba(125, 240, 255, 90); border-radius: 8px;"
+        )
+        scope_layout.addWidget(self.motor_scope, 1)
+        # 波形图例说明行
+        legend_row = QHBoxLayout()
+        legend_items = [
+            ("CH1 速度", "#00F5FF"), ("CH2 位置", "#FFE600"),
+            ("CH3 扭矩", "#FF4FD8"), ("CH4 Iq", "#39FF14"),
+            ("CH5 Vbus", "#FF3B30"), ("CH6 Ibus", "#B388FF"),
+            ("CH7 功率", "#FF9F0A"), ("CH8 状态", "#FFFFFF"),
+        ]
+        # 通道勾选框：勾选=显示该通道波形，取消=隐藏
+        self.motor_channel_checks = []
+        for index, (label, color) in enumerate(legend_items):
+            chk = QCheckBox(label)
+            chk.setChecked(True)
+            chk.setStyleSheet(
+                f"color: {color}; font-weight: 700; font-size: 11px; "
+                f"QCheckBox::indicator {{ width: 12px; height: 12px; }}"
+            )
+            chk.toggled.connect(
+                lambda checked, idx=index: self._on_motor_channel_toggled(idx, checked)
+            )
+            self.motor_channel_checks.append(chk)
+            legend_row.addWidget(chk)
+        legend_row.addStretch(1)
+        clear_scope_btn = QPushButton("清空波形")
+        clear_scope_btn.clicked.connect(self.clear_motor_scope)
+        legend_row.addWidget(clear_scope_btn)
+        scope_layout.addLayout(legend_row)
+        layout.addWidget(scope_group, 3)
+
+        # 控制区 + 日志
+        body = QSplitter(Qt.Horizontal)
+        body.setChildrenCollapsible(False)
+
+        # 左侧：控制入口（独立控制面板，空间充足不挤压）
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        open_panel_btn = QPushButton("打开电机控制面板")
+        open_panel_btn.setMinimumHeight(48)
+        open_panel_btn.setStyleSheet(
+            "QPushButton { background:#0e7490; color:white; border-radius:6px; "
+            "padding:10px; font-size:15px; font-weight:700; } "
+            "QPushButton:hover { background:#0891b2; }"
+        )
+        open_panel_btn.clicked.connect(self.open_motor_control_panel)
+        left_layout.addWidget(open_panel_btn)
+
+        # 快速操作：使能/失能（高频操作直接放在主页面）
+        quick_group = QGroupBox("快速操作")
+        quick_layout = QGridLayout(quick_group)
+        quick_enable_btn = QPushButton("使能")
+        quick_enable_btn.clicked.connect(lambda: self._send_motor_cmd("MOTOR_ENABLE"))
+        quick_disable_btn = QPushButton("失能")
+        quick_disable_btn.clicked.connect(lambda: self._send_motor_cmd("MOTOR_DISABLE"))
+        quick_layout.addWidget(quick_enable_btn, 0, 0)
+        quick_layout.addWidget(quick_disable_btn, 0, 1)
+        left_layout.addWidget(quick_group)
+        left_layout.addStretch(1)
+
+        # 右侧：日志
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        log_group = QGroupBox("CAN 日志")
+        log_layout = QVBoxLayout(log_group)
+        self.can_log = QPlainTextEdit()
+        self.can_log.setReadOnly(True)
+        self.can_log.setMaximumBlockCount(2000)
+        self.can_log.setStyleSheet(
+            "color: #d9f99d; background-color: rgba(8, 31, 52, 125); "
+            "border: 1px solid rgba(190, 255, 150, 90); border-radius: 6px;"
+        )
+        log_layout.addWidget(self.can_log)
+        # 日志控制按钮行
+        log_btn_row = QHBoxLayout()
+        clear_log_btn = QPushButton("清空日志")
+        clear_log_btn.clicked.connect(lambda: self.can_log.clear() if self.can_log else None)
+        log_btn_row.addWidget(clear_log_btn)
+        self.can_log_file_check = QCheckBox("记录到文件")
+        self.can_log_file_check.setToolTip("勾选后所有 TX/RX 报文写入电机日志文件，便于导出分析")
+        self.can_log_file_check.toggled.connect(self._on_log_file_toggled)
+        log_btn_row.addWidget(self.can_log_file_check)
+        self.can_log_open_btn = QPushButton("打开日志目录")
+        self.can_log_open_btn.clicked.connect(self._open_log_dir)
+        log_btn_row.addWidget(self.can_log_open_btn)
+        log_btn_row.addStretch(1)
+        log_layout.addLayout(log_btn_row)
+        right_layout.addWidget(log_group)
+
+        body.addWidget(left)
+        body.addWidget(right)
+        body.setSizes([340, 640])
+        layout.addWidget(body, 2)
+
+        return page
+
+    def connect_can(self):
+        if self.can_worker is not None:
+            return
+        baud_text = self.can_baud_combo.currentText() if self.can_baud_combo else "500K"
+        bitrate = CAN_BAUDRATES.get(baud_text, 500000)
+        try:
+            node_id = int(self.can_node_id_edit.text().strip()) if self.can_node_id_edit else 1
+        except ValueError:
+            node_id = 1
+        node_id = max(0, min(31, node_id))
+        self.can_worker = CANWorker("CAN", bitrate, node_id, self.queue_out)
+        self.can_worker.start()
+        # 若「记录到文件」已勾选，连接后立即开始记录完整原始数据
+        if (hasattr(self, "can_log_file_check") and self.can_log_file_check.isChecked()
+                and not hasattr(self, "_motor_log_path")):
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = self._log_dir() / f"motor_{stamp}.log"
+            self._motor_log_path = str(path)
+            try:
+                self.can_worker.start_logging(self._motor_log_path)
+            except Exception:
+                pass
+        # 仅在勾选「实时监控」时才启动轮询（默认关闭，避免物理层异常时自动刷屏）
+        if self.can_monitor_check and self.can_monitor_check.isChecked():
+            self._start_motor_monitor()
+        if self.can_status_edit:
+            self.can_status_edit.setText(f"正在连接 PCAN_USBBUS1 @ {baud_text}")
+
+    def disconnect_can(self):
+        self._stop_motor_monitor()
+        if self.can_worker:
+            self.can_worker.stop()
+            self.can_worker = None
+        if self.can_status_edit:
+            self.can_status_edit.setText("未连接")
+
+    def _start_motor_monitor(self):
+        if not hasattr(self, "_motor_monitor_timer"):
+            self._motor_monitor_timer = QTimer(self)
+            self._motor_monitor_timer.setInterval(100)  # 100ms 轮询一次
+            self._motor_monitor_timer.timeout.connect(self._motor_monitor_tick)
+        self._motor_monitor_seq = 0
+        self._motor_monitor_timer.start()
+
+    def _stop_motor_monitor(self):
+        if hasattr(self, "_motor_monitor_timer"):
+            self._motor_monitor_timer.stop()
+
+    def _on_monitor_toggled(self, checked):
+        """勾选/取消「实时监控」时启停轮询。"""
+        if checked:
+            self._start_motor_monitor()
+        else:
+            self._stop_motor_monitor()
+
+    def _motor_monitor_tick(self):
+        """周期性查询电机状态，喂给波形。"""
+        if self.can_worker is None or self.can_worker.bus is None:
+            return
+        if not (hasattr(self, "can_monitor_check") and self.can_monitor_check.isChecked()):
+            return
+        node_id = self._can_current_node_id()
+        # 依次查询：速度、位置、扭矩、Iq、Vbus、Ibus、功率、状态字
+        query_cmds = ["GET_VELOCITY", "GET_POSITION", "GET_TORQUE", "GET_I_Q",
+                      "GET_VBUS", "GET_IBUS", "GET_POWER", "GET_STATUSWORD"]
+        cmd = query_cmds[self._motor_monitor_seq % len(query_cmds)]
+        self._motor_monitor_seq += 1
+        try:
+            frame_id = can_build_frame_id(node_id, CAN_CMD[cmd])
+            self.can_worker.send(frame_id, b"")
+        except Exception:
+            pass
+
+    def clear_motor_scope(self):
+        if hasattr(self, "motor_scope") and self.motor_scope is not None:
+            self.motor_scope.clear()
+
+    def _on_motor_channel_toggled(self, index, checked):
+        """勾选/取消通道勾选框，控制波形对应通道显示/隐藏。"""
+        if hasattr(self, "motor_scope") and self.motor_scope is not None:
+            self.motor_scope.set_channel_visible(index, checked)
+
+    # ---------- 电机日志文件记录 ----------
+    def _log_dir(self):
+        """日志文件目录：脚本同目录下的 motor_logs。"""
+        d = Path(__file__).resolve().parent / "motor_logs"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return d
+
+    def _on_log_file_toggled(self, checked):
+        """勾选后新建日志文件，让 CANWorker 记录完整原始 TX/RX（不用精简、不过滤）；取消则关闭。"""
+        if checked:
+            try:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                path = self._log_dir() / f"motor_{stamp}.log"
+                self._motor_log_path = str(path)
+                # 关键：让 CANWorker 在收发源头记录完整原始数据
+                if self.can_worker is not None:
+                    self.can_worker.start_logging(self._motor_log_path)
+                if self.can_log:
+                    self.can_log.appendPlainText(f"[日志] 已开始完整记录到 {self._motor_log_path}")
+            except Exception as e:
+                if self.can_log:
+                    self.can_log.appendPlainText(f"[日志] 打开文件失败: {e}")
+                if hasattr(self, "can_log_file_check"):
+                    self.can_log_file_check.blockSignals(True)
+                    self.can_log_file_check.setChecked(False)
+                    self.can_log_file_check.blockSignals(False)
+        else:
+            if self.can_worker is not None:
+                self.can_worker.stop_logging()
+            if self.can_log:
+                self.can_log.appendPlainText(f"[日志] 已停止记录，文件: {getattr(self, '_motor_log_path', '')}")
+
+    def _write_log_line(self, line):
+        """保留空实现：原始数据记录已由 CANWorker 负责，此方法仅作兼容占位。"""
+        pass
+
+    def _open_log_dir(self):
+        """打开日志目录（跨平台）。"""
+        d = self._log_dir()
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(d))
+            elif sys.platform.startswith("darwin"):
+                subprocess.Popen(["open", str(d)])
+            else:
+                subprocess.Popen(["xdg-open", str(d)])
+        except Exception as e:
+            QMessageBox.warning(self, "提示", f"无法打开目录: {e}")
+
+    def _send_motor_cmd(self, cmd):
+        """发送无载荷命令（使能/失能/设零点/复位等）。"""
+        if self.can_worker is None:
+            QMessageBox.warning(self, "提示", "请先连接电机")
+            return
+        node_id = self._can_current_node_id()
+        try:
+            frame_id = can_build_frame_id(node_id, CAN_CMD[cmd])
+            self.can_worker.send(frame_id, b"")
+            line = f"[TX] {cmd} (node={node_id}, ID=0x{frame_id:03X})"
+            if self.can_log:
+                self.can_log.appendPlainText(line)
+            self._write_log_line(line)
+        except Exception as e:
+            if self.can_log:
+                self.can_log.appendPlainText(f"[发送失败] {e}")
+            self._write_log_line(f"[发送失败] {e}")
+
+    def send_can_target(self):
+        """发送目标值（速度/扭矩/位置）。"""
+        if self.can_worker is None:
+            QMessageBox.warning(self, "提示", "请先连接电机")
+            return
+        mode = self.can_target_mode_combo.currentText()
+        mode_map = {"速度": "SET_VELOCITY", "扭矩": "SET_TORQUE", "位置": "SET_POSITION"}
+        cmd = mode_map[mode]
+        try:
+            val = float(self.can_target_value_edit.text())
+        except ValueError:
+            QMessageBox.warning(self, "提示", "目标值必须是数字")
+            return
+        node_id = self._can_current_node_id()
+        try:
+            frame_id = can_build_frame_id(node_id, CAN_CMD[cmd])
+            data = can_pack_float(val)
+            self.can_worker.send(frame_id, data)
+            line = f"[TX] {cmd}={val} (node={node_id}, ID=0x{frame_id:03X})"
+            if self.can_log:
+                self.can_log.appendPlainText(line)
+            self._write_log_line(line)
+        except Exception as e:
+            if self.can_log:
+                self.can_log.appendPlainText(f"[发送失败] {e}")
+            self._write_log_line(f"[发送失败] {e}")
+
+    def _can_current_node_id(self):
+        try:
+            return int(self.can_node_id_edit.text().strip())
+        except (ValueError, AttributeError):
+            return 1
+
+    def switch_control_mode(self):
+        """通过 SET_CONFIG 动态切换控制模式（需在 IDLE 失能状态）。"""
+        if self.can_worker is None:
+            QMessageBox.warning(self, "提示", "请先连接电机")
+            return
+        mode = self.can_ctrl_mode_combo.currentData()
+        node_id = self._can_current_node_id()
+        # SET_CONFIG 帧数据：前4字节=字段索引(1-based, control_mode=11)，后4字节=值
+        import struct
+        data = struct.pack("<ii", 11, mode)
+        try:
+            frame_id = can_build_frame_id(node_id, CAN_CMD["SET_CONFIG"])
+            self.can_worker.send(frame_id, data)
+            mode_name = self.can_ctrl_mode_combo.currentText()
+            line = f"[TX] SET_CONFIG control_mode={mode} ({mode_name}) node={node_id}"
+            if self.can_log:
+                self.can_log.appendPlainText(line)
+            self._write_log_line(line)
+        except Exception as e:
+            if self.can_log:
+                self.can_log.appendPlainText(f"[切换模式失败] {e}")
+            self._write_log_line(f"[切换模式失败] {e}")
+
+    def set_current_limit(self):
+        """通过 SET_CONFIG 动态设置电流限幅 current_limit（字段索引7，需在 IDLE 失能状态）。"""
+        if self.can_worker is None:
+            QMessageBox.warning(self, "提示", "请先连接电机")
+            return
+        try:
+            val = float(self.cur_limit_edit.text().strip())
+        except (ValueError, AttributeError):
+            QMessageBox.warning(self, "提示", "电流限幅值必须是数字")
+            return
+        node_id = self._can_current_node_id()
+        import struct
+        # SET_CONFIG 帧数据：前4字节=字段索引(1-based, current_limit=7)，后4字节=float值
+        data = struct.pack("<if", 7, val)
+        try:
+            frame_id = can_build_frame_id(node_id, CAN_CMD["SET_CONFIG"])
+            self.can_worker.send(frame_id, data)
+            line = f"[TX] SET_CONFIG current_limit={val}A node={node_id}"
+            if self.can_log:
+                self.can_log.appendPlainText(line)
+            self._write_log_line(line)
+        except Exception as e:
+            if self.can_log:
+                self.can_log.appendPlainText(f"[设置电流限幅失败] {e}")
+            self._write_log_line(f"[设置电流限幅失败] {e}")
+
+    def send_can_manual(self):
+        if self.can_worker is None:
+            QMessageBox.warning(self, "提示", "请先连接 CAN")
+            return
+        try:
+            id_text = self.can_send_id_edit.text().strip()
+            frame_id = int(id_text, 16) if id_text.lower().startswith("0x") else int(id_text, 16)
+            data_text = self.can_send_data_edit.text().strip()
+            if data_text:
+                data = bytes.fromhex(data_text.replace(" ", ""))
+            else:
+                data = b""
+            if len(data) > 8:
+                raise ValueError("数据超过 8 字节")
+            self.can_worker.send(frame_id & 0x7FF, data)
+            line = (f"[TX] ID=0x{frame_id & 0x7FF:03X} DLC={len(data)} "
+                    f"DATA={' '.join(f'{b:02X}' for b in data) if data else '-'}")
+            if self.can_log:
+                self.can_log.appendPlainText(line)
+            self._write_log_line(line)
+        except Exception as e:
+            if self.can_log:
+                self.can_log.appendPlainText(f"[发送失败] {e}")
+            self._write_log_line(f"[发送失败] {e}")
 
     def build_tuning_page(self):
         page = QWidget()
@@ -3103,10 +4179,19 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         title_row = QHBoxLayout()
-        title_label = QLabel("调参界面")
+        back_btn = QPushButton("返回地图")
+        back_btn.clicked.connect(self.open_main_page)
+        car_btn = QPushButton("智能车")
+        car_btn.clicked.connect(self.open_smartcar_page)
+        motor_btn = QPushButton("电机")
+        motor_btn.clicked.connect(self.open_can_page)
+        title_label = QLabel("航模调参页面")
         title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
         title_row.addWidget(title_label)
         title_row.addStretch(1)
+        title_row.addWidget(back_btn)
+        title_row.addWidget(car_btn)
+        title_row.addWidget(motor_btn)
         layout.addLayout(title_row)
 
         pid_group = QGroupBox("PID 参数")
@@ -3237,13 +4322,19 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         title_row = QHBoxLayout()
-        back_btn = QPushButton("返回地图")
-        back_btn.clicked.connect(self.open_tuning_page)
+        tuning_btn = QPushButton("航模")
+        tuning_btn.clicked.connect(self.open_main_page)
+        car_btn = QPushButton("智能车")
+        car_btn.clicked.connect(self.open_smartcar_page)
+        motor_btn = QPushButton("电机")
+        motor_btn.clicked.connect(self.open_can_page)
         title_label = QLabel("智能车调参页面")
         title_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #15324a;")
         title_row.addWidget(title_label)
         title_row.addStretch(1)
-        title_row.addWidget(back_btn)
+        title_row.addWidget(tuning_btn)
+        title_row.addWidget(car_btn)
+        title_row.addWidget(motor_btn)
         layout.addLayout(title_row)
 
         raw_group = QGroupBox("最近一行原始数据")
@@ -3331,6 +4422,7 @@ class MainWindow(QMainWindow):
         conn_layout = QGridLayout(conn_group)
         self.car_conn_mode_combo = QComboBox()
         self.car_conn_mode_combo.addItems(["串口", "TCP", "UDP"])
+        self.car_conn_mode_combo.setCurrentText("TCP")
         self.car_ip_edit = QComboBox()
         self.car_ip_edit.setEditable(True)
         self.car_port_edit = QLineEdit("8080")
@@ -3526,16 +4618,19 @@ class MainWindow(QMainWindow):
         save_image_btn = QPushButton("保存当前图像")
         save_image_btn.clicked.connect(self.save_current_car_image)
         calibrate_ipm_btn = QPushButton("保存当前帧并打表")
-        calibrate_ipm_btn.setToolTip("保存当前 160×120 原始帧，并打开四点逆透视标定")
+        calibrate_ipm_btn.setToolTip("保存当前 160×120 原始帧，并打开双正方形八点逆透视标定")
         calibrate_ipm_btn.clicked.connect(self.calibrate_current_car_image)
         zoom_image_btn = QPushButton("放大图像")
         zoom_image_btn.clicked.connect(self.open_car_image_inspector)
         edge_monitor_btn = QPushButton("边线监视")
         edge_monitor_btn.clicked.connect(self.open_car_edge_monitor)
+        pid_tuning_btn = QPushButton("三环独立调参")
+        pid_tuning_btn.clicked.connect(self.open_car_pid_tuning)
         image_info.addWidget(save_image_btn)
         image_info.addWidget(calibrate_ipm_btn)
         image_info.addWidget(zoom_image_btn)
         image_info.addWidget(edge_monitor_btn)
+        image_info.addWidget(pid_tuning_btn)
         image_layout.addLayout(image_info)
         right_layout.addWidget(image_group, 1)
 
@@ -3851,6 +4946,7 @@ class MainWindow(QMainWindow):
         self.car_record_chunks.append((elapsed, channel, bytes(data)))
 
     def stop_smartcar_recording(self):
+        self.car_pid_tuning_dialog = None
         self.car_recording = False
         if hasattr(self, "car_record_btn") and self.car_record_btn:
             self.car_record_btn.setText("开始记录数据")
@@ -3982,8 +5078,8 @@ class MainWindow(QMainWindow):
 
         message = (
             f"已保存当前原始帧：\n{image_path}\n\n"
-            "标定窗口已打开。点击同一 45 cm × 45 cm 标定方框的四个真实角点，"
-            "确认紫色框后按 Enter 生成 ipm.cpp/hpp。"
+        "标定窗口已打开。先点击远端 45 cm × 45 cm 正方形四角，再点击近端正方形四角；"
+        "确认紫/绿两框后按 Enter 生成 ipm.cpp/hpp。"
         )
         if hasattr(self, "car_log"):
             self.car_log.appendPlainText(f"[IPM 标定] 已保存并打开标定：{image_path}")
@@ -3997,6 +5093,20 @@ class MainWindow(QMainWindow):
         self.car_image_inspect_dialog.show()
         self.car_image_inspect_dialog.raise_()
         self.car_image_inspect_dialog.activateWindow()
+
+    def open_car_pid_tuning(self):
+        if self.car_pid_tuning_dialog is None:
+            self.car_pid_tuning_dialog = SmartCarPidTuningDialog(self)
+        self.car_pid_tuning_dialog.show()
+        self.car_pid_tuning_dialog.raise_()
+        self.car_pid_tuning_dialog.activateWindow()
+
+    def open_motor_control_panel(self):
+        if self.motor_control_dialog is None:
+            self.motor_control_dialog = MotorControlDialog(self)
+        self.motor_control_dialog.show()
+        self.motor_control_dialog.raise_()
+        self.motor_control_dialog.activateWindow()
 
     def open_car_edge_monitor(self):
         if self.car_edge_monitor_dialog is None:
@@ -4092,13 +5202,16 @@ class MainWindow(QMainWindow):
             self.send_log.appendPlainText(f"[PWM发送失败->GNSS] {e}")
 
     def open_tuning_page(self):
-        self.page_stack.setCurrentIndex(1)
+        self.page_stack.setCurrentIndex(1)  # 航模调参（二级页）
 
     def open_smartcar_page(self):
-        self.page_stack.setCurrentIndex(2)
+        self.page_stack.setCurrentIndex(2)  # 智能车
+
+    def open_can_page(self):
+        self.page_stack.setCurrentIndex(3)  # 电机调试
 
     def open_main_page(self):
-        self.page_stack.setCurrentIndex(1)
+        self.page_stack.setCurrentIndex(0)  # 航模首页（地图界面）
 
     def toggle_maximize(self):
         if self.isMaximized():
@@ -4263,10 +5376,14 @@ class MainWindow(QMainWindow):
         if dialog.exec_() == QDialog.Accepted:
             self.config = dialog.get_config()
             save_config(self.config)
+            self.reload_map()
 
     def reload_map(self):
         self.map_view.setHtml(make_map_html(self.config.get("amap_key", ""), self.config.get("security_js_code", "")))
-        QTimer.singleShot(800, lambda: self.set_manual_mark_mode(self.manual_mark_mode.isChecked()))
+
+    def on_map_loaded(self, ok):
+        if ok:
+            self.set_manual_mark_mode(self.manual_mark_mode.isChecked())
 
     def append_log(self, text):
         try:
@@ -4355,10 +5472,16 @@ class MainWindow(QMainWindow):
                         except Exception:
                             pass
                     elif payload.startswith("$FCNT"):
-                        # 板端远端点数帧：$FCNT fln frn（数据区第二行：近端/远端点个数）
+                        # $FCNT fln frn rln rrn mn
+                        # fln/frn=远端有效点数；rln/rrn=重采样后近左/近右；mn=重采样后中线
                         try:
                             parts = payload.split()
                             self.car_far_counts = (int(parts[1]), int(parts[2]))
+                            self.car_resampled_counts = (
+                                int(parts[3]) if len(parts) > 3 else -1,
+                                int(parts[4]) if len(parts) > 4 else -1,
+                                int(parts[5]) if len(parts) > 5 else -1,
+                            )
                         except Exception:
                             pass
                     elif payload.startswith("$LOSS"):
@@ -4442,11 +5565,151 @@ class MainWindow(QMainWindow):
                     self.handle_smartcar_listen_event(channel, payload)
                 elif kind == "raw_bytes":
                     self.record_smartcar_raw_bytes(channel, payload)
+                elif kind == "can_status":
+                    if self.can_status_edit is not None:
+                        self.can_status_edit.setText(payload)
+                    if self.can_log is not None:
+                        self.can_log.appendPlainText(f"[状态] {payload}")
+                elif kind == "can_rx":
+                    self.handle_can_rx(payload)
         except queue.Empty:
             pass
         except Exception as e:
             # 主界面已删，忽略所有主界面控件相关错误，防止闪退
             pass
+
+    def handle_can_rx(self, payload):
+        """解析并显示收到的 CAN 报文，同时更新实时数值和波形。payload = (frame_id, data_bytes[, meta])"""
+        if self.can_log is None:
+            return
+        # 兼容旧格式（2元组）和新格式（3元组带 meta）
+        if len(payload) == 3:
+            frame_id, data, meta = payload
+        else:
+            frame_id, data = payload
+            meta = {}
+        is_error = bool(meta.get("is_error_frame", False))
+        is_remote = bool(meta.get("is_remote_frame", False))
+
+        node_id, cmd = can_parse_frame_id(frame_id)
+        cmd_name = CAN_CMD_NAME.get(cmd, f"CMD_{cmd}")
+
+        # 错误帧/远程帧：直接原样打印，不做命令解析
+        if is_error:
+            self.can_log.appendPlainText(
+                f"[RX-ERROR] 错误帧 (总线检测到错误，通常由接线/波特率/终端电阻引起)"
+            )
+            return
+        if is_remote:
+            self.can_log.appendPlainText(
+                f"[RX-RTR] ID=0x{frame_id:03X} 远程帧(请求发送)"
+            )
+            return
+
+        # 维护电机状态字典（用于攒齐一帧波形数据）
+        if not hasattr(self, "_motor_state"):
+            self._motor_state = {}
+
+        # 尝试按命令类型解码数值
+        decoded = ""
+        try:
+            if cmd in (CAN_CMD["GET_TORQUE"], CAN_CMD["GET_VELOCITY"],
+                       CAN_CMD["GET_POSITION"], CAN_CMD["GET_I_Q"],
+                       CAN_CMD["GET_VBUS"], CAN_CMD["GET_IBUS"],
+                       CAN_CMD["GET_POWER"]) and len(data) >= 4:
+                value = can_unpack_float(data)
+                decoded = f" = {value:.4f}"
+                self._update_motor_value(cmd, value)
+            elif cmd in (CAN_CMD["HEARTBEAT"],) and len(data) > 0:
+                # 心跳帧：按 ASCII 解码成文本显示
+                text = "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+                decoded = f" 文本=\"{text}\""
+            elif cmd in (CAN_CMD["GET_STATUSWORD"],) and len(data) >= 8:
+                status = can_unpack_uint32(data, 0)
+                errors = can_unpack_uint32(data, 4)
+                decoded = f" status={status} errors={errors}"
+                self._update_motor_value(cmd, float(status))
+                self._motor_state["errors"] = errors
+            elif cmd in (CAN_CMD["GET_FW_VERSION"],) and len(data) >= 8:
+                major = can_unpack_int32(data, 0)
+                minor = can_unpack_int32(data, 4)
+                decoded = f" v{major}.{minor}"
+            elif cmd in (CAN_CMD["MOTOR_ENABLE"], CAN_CMD["MOTOR_DISABLE"],
+                         CAN_CMD["CALIB_START"], CAN_CMD["CALIB_ABORT"],
+                         CAN_CMD["ANTICOGGING_START"], CAN_CMD["ANTICOGGING_ABORT"],
+                         CAN_CMD["SET_HOME"], CAN_CMD["ERROR_RESET"],
+                         CAN_CMD["SAVE_ALL_CONFIG"], CAN_CMD["RESET_ALL_CONFIG"]) and len(data) >= 4:
+                ret = can_unpack_int32(data)
+                decoded = f" ret={ret}"
+        except Exception:
+            decoded = ""
+
+        hex_data = " ".join(f"{b:02X}" for b in data) if data else "-"
+        line = (f"[RX] ID=0x{frame_id:03X} node={node_id} {cmd_name} DLC={len(data)} "
+                f"DATA={hex_data}{decoded}")
+        # 精简日志模式：隐藏轮询查询类(GET_*)回帧（屏幕不刷屏），但若开启记录则仍写入文件
+        quiet = bool(getattr(self, "can_quiet_check", None) and self.can_quiet_check.isChecked())
+        if quiet and cmd in (CAN_CMD["GET_TORQUE"], CAN_CMD["GET_VELOCITY"],
+                             CAN_CMD["GET_POSITION"], CAN_CMD["GET_I_Q"],
+                             CAN_CMD["GET_VBUS"], CAN_CMD["GET_IBUS"],
+                             CAN_CMD["GET_POWER"], CAN_CMD["GET_STATUSWORD"]):
+            self._write_log_line(line)
+            return
+        self.can_log.appendPlainText(line)
+        self._write_log_line(line)
+
+    def _update_motor_value(self, cmd, value):
+        """更新单个电机状态量，并在攒齐后喂给波形。"""
+        # 命令 -> (波形通道索引, 数值编辑框 key)
+        cmd_map = {
+            CAN_CMD["GET_VELOCITY"]: (0, "vel"),
+            CAN_CMD["GET_POSITION"]: (1, "pos"),
+            CAN_CMD["GET_TORQUE"]: (2, "torque"),
+            CAN_CMD["GET_I_Q"]: (3, "iq"),
+            CAN_CMD["GET_VBUS"]: (4, "vbus"),
+            CAN_CMD["GET_IBUS"]: (5, "ibus"),
+            CAN_CMD["GET_POWER"]: (6, "power"),
+            CAN_CMD["GET_STATUSWORD"]: (7, "state"),
+        }
+        if cmd not in cmd_map:
+            return
+        channel_index, edit_key = cmd_map[cmd]
+        self._motor_state[channel_index] = value
+
+        # 更新数值显示框
+        if hasattr(self, "motor_value_edits") and edit_key in self.motor_value_edits:
+            if edit_key == "state":
+                # 状态码显示为状态名
+                self.motor_value_edits[edit_key].setText(self._motor_state_name(int(value)))
+            else:
+                self.motor_value_edits[edit_key].setText(f"{value:.4f}")
+
+        # 攒齐 8 个通道后喂给波形
+        if hasattr(self, "motor_scope") and self.motor_scope is not None:
+            if len(self._motor_state) >= 8:
+                sample = [self._motor_state.get(i, 0.0) for i in range(8)]
+                self.motor_scope.add_sample(sample)
+
+    @staticmethod
+    def _motor_state_name(status):
+        """把 status_code 转成可读状态名。"""
+        # status_code 的低位是 FSM 状态：1=IDLE 2=RUN 3=CALIBRATION 4=ANTICOGGING
+        # 但固件 GET_STATUSWORD 返回的是 statusword.status.status_code
+        names = {1: "IDLE", 2: "RUN", 3: "CALIB", 4: "ANTICOG"}
+        # 也可能返回位掩码形式
+        if status in names:
+            return names[status]
+        # 位掩码形式：bit0=switched_on, bit1=target_reached, bit2=current_limit
+        flags = []
+        if status & 0x01:
+            flags.append("ON")
+        if status & 0x02:
+            flags.append("TGT")
+        if status & 0x04:
+            flags.append("CLIM")
+        if flags:
+            return "+".join(flags)
+        return str(status)
 
     def handle_smartcar_listen_event(self, event, payload):
         if event == "status":
@@ -4561,6 +5824,11 @@ class MainWindow(QMainWindow):
         if image is None or image.isNull():
             return
 
+        # 崩溃定位插桩：每 30 帧打印一次当前处理阶段
+        self._dbg_cnt = getattr(self, "_dbg_cnt", 0) + 1
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=decoded cam={camera_type} {width}x{height}")
+
         # Keep the received frame separate so saved images can omit all visual overlays.
         self.last_car_raw_image = image.copy()
         self.car_image_size = (width, height)
@@ -4576,18 +5844,26 @@ class MainWindow(QMainWindow):
             merged_overlay.update(overlay_src)
         self._last_full_overlay = merged_overlay
         overlay_src = merged_overlay
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=canvas_pre")
         image = image.convertToFormat(QImage.Format_RGB32)
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=after_convert")
         info_w = 138
         canvas = QImage(width + info_w, height, QImage.Format_RGB32)
         canvas.fill(QColor(5, 16, 28))
         canvas_painter = QPainter(canvas)
         canvas_painter.drawImage(info_w, 0, image)
         canvas_painter.end()
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=after_canvas_draw ov_keys={list(overlay_src.keys())}")
         image = canvas
         width += info_w
         painter = QPainter(image)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.translate(info_w, 0)
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=painter_ready")
 
         def _rgb565(c565):
             return QColor(((c565 >> 11) & 0x1F) << 3,
@@ -4604,15 +5880,17 @@ class MainWindow(QMainWindow):
             col = _rgb565(color565)
             valid = [(x + BND_OFFSET_X, y) for (x, y) in pts
                      if 0 <= x < width and 0 <= y < height]
+            if self._dbg_cnt == 1:
+                print(f"[DBG-img]   ov color={hex(color565)} raw_pts={len(pts)} valid={len(valid)}")
             if not valid:
                 continue
-            # 多点（边线/中线）按发送顺序连线；黄色(0xFFE0)画虚线
-            if len(valid) >= 2:
-                pen_style = Qt.DashLine if color565 in DASH_COLORS else Qt.SolidLine
-                painter.setPen(QPen(col, 1, pen_style))
+            # 原始近端轨迹（黄/橙）仅显示采样点，断线时不在上位机跨段补画虚线。
+            # 其余边线/中线按接收顺序连成实线。
+            if len(valid) >= 2 and color565 not in DASH_COLORS:
+                painter.setPen(QPen(col, 1, Qt.SolidLine))
                 for i in range(1, len(valid)):
-                    painter.drawLine(valid[i-1][0], valid[i-1][1],
-                                     valid[i][0], valid[i][1])
+                    painter.drawLine(int(valid[i-1][0]), int(valid[i-1][1]),
+                                     int(valid[i][0]), int(valid[i][1]))
             # 每个点画实心圆；单点(前瞻/角点)画大一些
             painter.setPen(QPen(col, 1))
             painter.setBrush(col)
@@ -4676,6 +5954,9 @@ class MainWindow(QMainWindow):
 
         painter.end()
         
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=painted")
+
         # 录屏：把当前帧写入视频
         if getattr(self, 'recording', False) and getattr(self, 'video_writer', None):
             try:
@@ -4688,6 +5969,8 @@ class MainWindow(QMainWindow):
                 print(f"录屏帧写入失败: {e}")
         
         pixmap = QPixmap.fromImage(image)
+        if self._dbg_cnt % 30 == 1:
+            print(f"[DBG-img] {self._dbg_cnt} phase=setpixmap w={self.car_image_label.width()} h={self.car_image_label.height()}")
         self.last_car_image_qimage = image.copy()
         self.last_car_image_pixmap = pixmap
         self.car_image_label.setPixmap(pixmap.scaled(
@@ -4796,6 +6079,12 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    # 全局异常钩子：闪退前打印 Python 堆栈，便于定位崩溃行
+    def _excepthook(etype, evalue, etb):
+        import traceback
+        traceback.print_exception(etype, evalue, etb)
+        print("[CRASH] Python 异常如上，程序即将退出")
+    sys.excepthook = _excepthook
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     window = MainWindow()

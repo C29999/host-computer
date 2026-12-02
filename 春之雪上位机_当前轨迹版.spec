@@ -1,12 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+pcan_dll = Path(SPECPATH) / 'PCANBasic.dll'
 
 a = Analysis(
     ['gnss_host.py'],
     pathex=[],
-    binaries=[],
+    binaries=[(str(pcan_dll), '.')] if pcan_dll.is_file() else [],
     datas=[('assets', 'assets')],
-    hiddenimports=[],
+    hiddenimports=['can.interfaces.pcan'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
